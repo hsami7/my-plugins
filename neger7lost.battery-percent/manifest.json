@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "neger7lost.battery-percent",
+  "name": "Battery Percentage",
+  "version": "1.0.0",
+  "author": "neger7lost",
+  "description": "Shows battery percentage as text in the top bar",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Battery Percentage",
+    "description": "Displays battery % next to the battery icon",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
