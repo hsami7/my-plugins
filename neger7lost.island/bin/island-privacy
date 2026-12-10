@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""What is using your microphone, camera, screen or location right now.
+
+    island-privacy        one JSON line: {"mic": [...], "camera": [...], "screen": [...], "location": [...]}
+
+Each entry is {"app": name, "pid": n}. Read-only and local:
+  mic       PipeWire capture streams fed by a real microphone (not ones that
+            only record what your speakers play, like visualizers)
+  camera    PipeWire camera streams, and processes holding /dev/video* open
+  screen    PipeWire screen-cast streams (portal sharing), screen recorders
+  location  GeoClue clients that are active (only if GeoClue runs)
+"""
+import json
+import os
+import re
+import subprocess
+
+RECORDERS = {"gpu-screen-recorder": "Screen recording", "wf-recorder": "Screen recording",
+             "wl-screenrec": "Screen recording", "obs": "OBS Studio", "kooha": "Kooha"}
+IGNORE_APPS = {"pavucontrol", "pwvucontrol", "helvum", "qpwgraph"}  # level meters, patchbays
+
+
+def clean(s, n=40):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(s or "")).strip()[:n]
+
+
+def comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def pretty(name):
+    n = clean(name)
+    if not n:
+        return ""
+    known = {"chromium": "Chromium", "chrome": "Chrome", "google-chrome": "Chrome", "brave": "Brave",
+             "brave-browser": "Brave", "firefox": "Firefox", "zen": "Zen", "discord": "Discord", "Discord": "Discord",
+             "zoom": "Zoom", "teams": "Teams", "obs": "OBS Studio", "signal-desktop": "Signal", "slack": "Slack",
+             "telegram-desktop": "Telegram", "voxtype": "Voxtype", "t3code": "T3 Code", "electron": "Electron"}
+    base = n.split("/")[-1]
+    return known.get(base, known.get(base.lower(), n[:1].upper() + n[1:]))
+
+
+def add(out, kind, app, pid=0):
+    app = pretty(app)
+    if not app or app.lower() in IGNORE_APPS:
+        return
+    for e in out[kind]:
+        if e["app"] == app:
+            return
+    out[kind].append({"app": app, "pid": int(pid or 0)})
+
+
+def pipewire(out):
+    try:
+        data = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=3).stdout or "[]")
+    except Exception:
+        return
+    nodes, links = {}, []
+    for o in data:
+        t = o.get("type", "")
+        if t == "PipeWire:Interface:Node":
+            info = o.get("info") or {}
+            nodes[o["id"]] = {"props": info.get("props") or {}, "state": info.get("state")}
+        elif t == "PipeWire:Interface:Link":
+            info = o.get("info") or {}
+            links.append((info.get("output-node-id"), info.get("input-node-id"), info.get("state")))
+    feeds = {}
+    for src, dst, state in links:
+        if state in ("active", "paused", "init", "negotiating", "allocating") and src in nodes:
+            feeds.setdefault(dst, []).append(nodes[src]["props"])
+    for nid, n in nodes.items():
+        p = n["props"]
+        cls = p.get("media.class", "")
+        if n["state"] != "running" or not cls.startswith("Stream/Input"):
+            continue
+        app = p.get("application.name") or p.get("application.process.binary") or p.get("node.name")
+        pid = p.get("application.process.id") or 0
+        sources = feeds.get(nid, [])
+        if cls == "Stream/Input/Audio":
+            # A real microphone feeds it (not a sink's monitor = what you hear).
+            if any(s.get("media.class") == "Audio/Source" for s in sources) or (
+                    not sources and "monitor" not in (str(p.get("target.object", "")) + str(p.get("stream.capture.sink", "")))):
+                if str(p.get("stream.capture.sink", "")).lower() != "true":
+                    add(out, "mic", app, pid)
+        elif cls == "Stream/Input/Video":
+            names = " ".join(str(s.get("node.name", "")) + " " + str(s.get("media.role", "")) for s in sources).lower()
+            if "portal" in names or "screencast" in names or "screen" in names:
+                add(out, "screen", app, pid)
+            else:
+                add(out, "camera", app, pid)
+
+
+def processes(out):
+    """One pass over your processes: screen recorders by name, and anything
+    holding a camera device (/dev/video*) open directly."""
+    has_video = any(d.startswith("video") for d in os.listdir("/dev"))
+    me = os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != me:
+                continue
+            name = comm(pid)
+            if name in RECORDERS:
+                add(out, "screen", RECORDERS[name], pid)
+            if not has_video:
+                continue
+            for fd in os.scandir(f"/proc/{pid}/fd"):
+                if os.readlink(fd.path).startswith("/dev/video"):
+                    add(out, "camera", name, pid)
+                    break
+        except OSError:
+            continue
+
+
+def geoclue(out):
+    """Active GeoClue clients, when GeoClue is running at all."""
+    try:
+        tree = subprocess.run(["busctl", "--system", "--list", "tree", "org.freedesktop.GeoClue2"],
+                              capture_output=True, text=True, timeout=2)
+    except Exception:
+        return
+    if tree.returncode != 0:
+        return
+    for path in tree.stdout.split():
+        if "/Client/" not in path:
+            continue
+        def prop(name):
+            r = subprocess.run(["busctl", "--system", "get-property", "org.freedesktop.GeoClue2", path,
+                                "org.freedesktop.GeoClue2.Client", name], capture_output=True, text=True, timeout=2)
+            return r.stdout.strip()
+        if prop("Active").endswith("true"):
+            m = re.search(r'"(.*)"', prop("DesktopId"))
+            add(out, "location", m.group(1) if m else "An app")
+
+
+def main():
+    out = {"mic": [], "camera": [], "screen": [], "location": []}
+    pipewire(out)
+    processes(out)
+    geoclue(out)
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

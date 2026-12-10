@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Run every test: the pure model under node, then the hook against a throwaway runtime dir.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+node "$here/tests/model.test.js"
+node "$here/tests/plugin.test.mjs"
+python3 -I "$here/tests/calendar_test.py"
+
+export XDG_RUNTIME_DIR=$(mktemp -d)
+trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+hook="$here/bin/island-hook"
+state="$XDG_RUNTIME_DIR/neger7lost-island/state.json"
+
+echo '{"session_id":"s1","cwd":"/tmp/proj"}' | "$hook" claude UserPromptSubmit
+echo '{"session_id":"s1","tool_name":"Bash","tool_input":{"command":"<img src=x>"}}' | "$hook" claude PermissionRequest
+[[ $(jq -r '.sessions["claude:s1"].state' "$state") == waiting ]]
+[[ $(jq -r '.events[-1].level' "$state") == permission ]]
+echo '{"session_id":"s1"}' | "$hook" claude Stop
+echo '{"session_id":"s1"}' | "$hook" claude Stop
+[[ $(jq '[.events[] | select(.level == "done")] | length' "$state") == 1 ]]
+echo '{"session_id":"s1","notification_type":"idle_prompt","message":"Claude is waiting for your input"}' | "$hook" claude Notification
+[[ $(jq -r '.sessions["claude:s1"].state' "$state") == idle ]]
+[[ $(echo '{}' | "$hook" antigravity Stop) == '{}' ]]
+echo 'not json' | "$hook" codex Stop
+# A detached server has no window in its parent chain: the launcher's hint decides.
+echo '{"session_id":"s6"}' | ISLAND_TEST_HOST=unknown ISLAND_HOST=t3 "$hook" opencode idle
+[[ $(jq -r '.sessions["opencode:s6"].host' "$state") == t3 ]]
+echo '{"session_id":"s7"}' | ISLAND_TEST_HOST=unknown ISLAND_HOST=terminal "$hook" opencode idle
+[[ $(jq -r '.sessions["opencode:s7"].host' "$state") == terminal ]]
+echo '{"session_id":"s8"}' | ISLAND_TEST_HOST=t3 "$hook" opencode idle
+[[ $(jq -r '.sessions["opencode:s8"].host' "$state") == t3 ]]
+echo '{"session_id":"s1"}' | "$hook" claude SessionEnd
+[[ $(jq '.sessions | has("claude:s1")' "$state") == false ]]
+"$hook" nobody Stop </dev/null
+# The OpenCode bridge is a V2 plugin: a default definition with an id and setup.
+tmpjs=$(mktemp --suffix=.mjs)
+cp "$here/integrations/opencode/neger7lost-island.js" "$tmpjs"
+node --check "$tmpjs"
+rm -f "$tmpjs"
+echo "ok - hook"
+
+# ---- interruptions and errors: never stuck "working", never a false "finished"
+st() { jq -r ".sessions[\"$1\"].state" "$state"; }
+att() { jq -r ".sessions[\"$1\"].attention.level // \"none\"" "$state"; }
+dones() { jq "[.events[] | select(.key == \"$1\" and .level == \"done\")] | length" "$state"; }
+h() { echo "$2" | ISLAND_TEST_HOST=terminal "$hook" "$1" "$3"; }
+# Esc / Ctrl+C mid-turn sends no Stop: Claude's idle_prompt settles it, quietly.
+h claude '{"session_id":"i1","cwd":"/tmp/p"}' UserPromptSubmit
+h claude '{"session_id":"i1","tool_name":"Bash","tool_input":{"command":"sleep 9"}}' PreToolUse
+h claude '{"session_id":"i1","notification_type":"idle_prompt","message":"Claude is waiting for your input"}' Notification
+[[ $(st claude:i1) == idle && $(dones claude:i1) == 0 ]]
+# A denied permission (no Stop follows) doesn't stay "needs permission" forever.
+h claude '{"session_id":"i2"}' UserPromptSubmit
+h claude '{"session_id":"i2","tool_name":"Bash","tool_input":{"command":"rm x"}}' PermissionRequest
+h claude '{"session_id":"i2","notification_type":"idle_prompt","message":"waiting for your input"}' Notification
+[[ $(st claude:i2) == idle ]]
+# The async PreToolUse can land after the permission request: it stays waiting.
+h claude '{"session_id":"i3"}' UserPromptSubmit
+h claude '{"session_id":"i3","tool_name":"Bash","tool_input":{"command":"rm y"}}' PermissionRequest
+h claude '{"session_id":"i3","tool_name":"Bash","tool_input":{"command":"rm y"}}' PreToolUse
+[[ $(st claude:i3) == waiting ]]
+# Claude's permission Notification after the request doesn't ring a second time.
+n=$(jq '.events | length' "$state")
+h claude '{"session_id":"i3","notification_type":"permission_prompt","message":"Claude needs your permission"}' Notification
+[[ $(jq '.events | length' "$state") == "$n" ]]
+# Manual /compact between turns: not "working".
+h claude '{"session_id":"i4"}' Stop
+h claude '{"session_id":"i4","trigger":"manual"}' PreCompact
+[[ $(st claude:i4) != working ]]
+# Auto-compaction mid-turn keeps the turn, so its Stop still says "finished".
+h claude '{"session_id":"i5"}' UserPromptSubmit
+h claude '{"session_id":"i5","trigger":"auto"}' PreCompact
+h claude '{"session_id":"i5","source":"compact"}' SessionStart
+h claude '{"session_id":"i5","last_assistant_message":"done"}' Stop
+[[ $(dones claude:i5) == 1 ]]
+# A sub-agent's tool call after the turn ended doesn't revive "working".
+h claude '{"session_id":"i6"}' UserPromptSubmit
+h claude '{"session_id":"i6"}' Stop
+h claude '{"session_id":"i6","agent_id":"sub1","tool_name":"Read","tool_input":{}}' PreToolUse
+[[ $(st claude:i6) == idle ]]
+# API errors read as words, not codes, and are errors, not finishes.
+h claude '{"session_id":"i7"}' UserPromptSubmit
+h claude '{"session_id":"i7","error":"rate_limit"}' StopFailure
+[[ $(att claude:i7) == error && $(dones claude:i7) == 0 ]]
+jq -e '.sessions["claude:i7"].attention.message | test("rate limit")' "$state" >/dev/null
+# Codex: an aborted turn (Stop with nothing said) is not a finish.
+h codex '{"session_id":"c1"}' UserPromptSubmit
+h codex '{"session_id":"c1"}' Stop
+[[ $(st codex:c1) == idle && $(dones codex:c1) == 0 ]]
+# Antigravity: an error / a cancel are not finishes.
+h antigravity '{"conversationId":"g1"}' PreInvocation >/dev/null
+h antigravity '{"conversationId":"g1","terminationReason":"TERMINATION_REASON_ERROR","error":"RESOURCE_EXHAUSTED"}' Stop >/dev/null
+[[ $(att antigravity:g1) == error && $(dones antigravity:g1) == 0 ]]
+h antigravity '{"conversationId":"g2"}' PreInvocation >/dev/null
+h antigravity '{"conversationId":"g2","terminationReason":"TERMINATION_REASON_USER_CANCELED"}' Stop >/dev/null
+[[ $(st antigravity:g2) == idle && $(dones antigravity:g2) == 0 ]]
+# OpenCode: interrupted by you is quiet; by shutdown is an error; a retry keeps working.
+h opencode '{"session_id":"o1"}' busy
+h opencode '{"session_id":"o1","reason":"user"}' interrupted
+[[ $(st opencode:o1) == idle && $(dones opencode:o1) == 0 ]]
+h opencode '{"session_id":"o2"}' busy
+h opencode '{"session_id":"o2","reason":"shutdown"}' interrupted
+[[ $(att opencode:o2) == error ]]
+h opencode '{"session_id":"o3"}' busy
+h opencode '{"session_id":"o3","message":"Rate limited (attempt 2)"}' retry
+[[ $(st opencode:o3) == working ]]
+echo "ok - interruptions and errors"
+
+# Answering from the island: the hook waits, the island writes a reply, the
+# hook prints Claude's decision (with the suggested rule for "always").
+dir="$XDG_RUNTIME_DIR/neger7lost-island"
+touch "$dir/alive"
+out=$(mktemp)
+echo '{"session_id":"s2","cwd":"/tmp/p","tool_name":"Edit","tool_input":{"file_path":"/tmp/p/a.ts","old_string":"x","new_string":"y"},"permission_suggestions":[{"type":"addRules"}]}' \
+  | ISLAND_TEST_HOST=terminal "$hook" claude PermissionRequest >"$out" &
+waiter=$!
+for _ in $(seq 50); do id=$(jq -r '.sessions["claude:s2"].request.id // empty' "$state" 2>/dev/null); [[ -n $id ]] && break; sleep 0.1; done
+[[ $(jq -r '.sessions["claude:s2"].request.detail' "$state") == $'- x\n+ y' ]]
+printf '{"behavior":"always"}' > "$dir/replies/$id"
+wait "$waiter"
+[[ $(jq -r '.hookSpecificOutput.decision.behavior' "$out") == allow ]]
+[[ $(jq -r '.hookSpecificOutput.decision.updatedPermissions[0].type' "$out") == addRules ]]
+[[ $(jq -r '.sessions["claude:s2"].state' "$state") == working ]]
+
+# Codex inside T3 Code: T3 answers, the island never waits.
+echo '{"session_id":"s3","tool_name":"Bash","tool_input":{"command":"ls"}}' | ISLAND_TEST_HOST=t3 timeout 3 "$hook" codex PermissionRequest
+[[ $(jq -r '.sessions["codex:s3"].request // "none"' "$state") == none ]]
+
+# Island gone while waiting: step aside so the terminal prompt decides.
+echo '{"session_id":"s4","tool_name":"Bash","tool_input":{"command":"ls"}}' | ISLAND_TEST_HOST=terminal "$hook" claude PermissionRequest >"$out" &
+waiter=$!
+sleep 0.5; touch -d '-1 min' "$dir/alive"
+timeout 5 tail --pid=$waiter -f /dev/null
+[[ ! -s $out ]]
+rm -f "$out"
+# Questions: the island answers by option index; the hook hands Claude the labels.
+cat >"$out.q" <<'JSON'
+{"session_id":"s5","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which framework?","header":"Framework","multiSelect":false,"options":[{"label":"React"},{"label":"Vue"}]},{"question":"Extras?","header":"Extras","multiSelect":true,"options":[{"label":"Tests"},{"label":"Docs"},{"label":"CI"}]}]}}
+JSON
+touch "$dir/alive"
+ISLAND_TEST_HOST=t3 "$hook" claude AskQuestion <"$out.q" >"$out" &
+waiter=$!
+for _ in $(seq 50); do id=$(jq -r '.sessions["claude:s5"].request.id // empty' "$state" 2>/dev/null); [[ -n $id ]] && break; sleep 0.1; done
+[[ $(jq -r '.sessions["claude:s5"].request.questions[1].options[2].label' "$state") == CI ]]
+printf '{"behavior":"answer","picks":[[1],[0,2]]}' > "$dir/replies/$id"
+wait "$waiter"
+[[ $(jq -r '.hookSpecificOutput.permissionDecision' "$out") == allow ]]
+[[ $(jq -r '.hookSpecificOutput.updatedInput.answers["Which framework?"]' "$out") == Vue ]]
+[[ $(jq -r '.hookSpecificOutput.updatedInput.answers["Extras?"]' "$out") == "Tests, CI" ]]
+[[ $(jq -r '.hookSpecificOutput.updatedInput.questions | length' "$out") == 2 ]]
+# A bad pick (two answers to a single-choice question) hands the question back.
+ISLAND_TEST_HOST=t3 "$hook" claude AskQuestion <"$out.q" >"$out" &
+waiter=$!
+for _ in $(seq 50); do id2=$(jq -r '.sessions["claude:s5"].request.id // empty' "$state" 2>/dev/null); [[ -n $id2 && $id2 != "$id" ]] && break; sleep 0.1; done
+printf '{"behavior":"answer","picks":[[0,1],[0]]}' > "$dir/replies/$id2"
+wait "$waiter"
+[[ ! -s $out ]]
+rm -f "$out.q"
+echo "ok - answering from the island"
+
+[[ $("$here/bin/island-vps" '-oProxyCommand=sh') == *'bad target'* ]]
+[[ $("$here/bin/island-vps" 'a;b@host') == *'bad target'* ]]
+echo "ok - vps target validation"
+echo "all tests passed"

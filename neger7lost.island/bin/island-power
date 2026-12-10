@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Reboot or power off a machine the island watches.
+#
+#   island-power <local|user@host> <reboot|poweroff> [port]
+#
+# "local" is this laptop. A server is reached over the same key-only SSH the
+# health check uses (BatchMode: no password is ever asked for or stored) and
+# needs passwordless sudo for systemctl there.
+set -u
+target=${1:-}
+action=${2:-}
+port=${3:-22}
+
+[[ $action == reboot || $action == poweroff ]] || { echo "island-power: unknown action" >&2; exit 2; }
+[[ $port =~ ^[0-9]{1,5}$ ]] || { echo "island-power: bad port" >&2; exit 2; }
+
+if [[ $target == local ]]; then
+  exec systemctl "$action"
+fi
+
+[[ $target =~ ^([A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._:-]{1,253}$ ]] || { echo "island-power: bad target" >&2; exit 2; }
+[[ $target == -* ]] && { echo "island-power: bad target" >&2; exit 2; }
+exec timeout 25 ssh -T -p "$port" -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new \
+  -- "$target" "sudo -n systemctl $action"

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Bring an agent's window forward.
+#
+#   island-focus <host> <agent-pid> <host-pid> [tmux-pane] [t3-thread] [t3-env] [project]
+#
+# With a T3 thread, T3 Code opens that exact thread (t3code://threads/...),
+# like clicking its notification would.
+# host: terminal | tmux | t3 | antigravity-ide | unknown. The window is found
+# by walking up from the agent's process to a process that owns a window, so
+# it is always the agent's own terminal, never a guess.
+set -u
+host=${1:-unknown}
+agent_pid=${2:-0}
+host_pid=${3:-0}
+pane=${4:-}
+thread=${5:-}
+env=${6:-}
+project=${7:-}
+project=${project//[^A-Za-z0-9._ -]/}
+[[ $thread =~ ^[A-Za-z0-9-]{8,64}$ ]] || thread=""
+[[ $env =~ ^[A-Za-z0-9-]{8,64}$ ]] || env=""
+[[ $agent_pid =~ ^[0-9]+$ ]] || agent_pid=0
+[[ $host_pid =~ ^[0-9]+$ ]] || host_pid=0
+[[ $pane =~ ^%[0-9]+$ ]] || pane=""
+
+clients=$(hyprctl clients -j 2>/dev/null) || exit 0
+
+focus() {
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$1\" })" >/dev/null 2>&1 ||
+    hyprctl dispatch focuswindow "address:$1" >/dev/null 2>&1
+}
+
+# Several windows of one app: the one whose title names the project first,
+# then the most recently used.
+by_class() {
+  jq -r --arg c "$1" --arg p "$project" '[.[] | select(.class | test($c; "i"))]
+    | sort_by([(if $p != "" and (.title | contains($p)) then 0 else 1 end), .focusHistoryID]) | .[0].address // empty' <<<"$clients"
+}
+
+by_pid() {
+  jq -r --argjson p "$1" --arg pr "$project" '[.[] | select(.pid == $p)]
+    | sort_by([(if $pr != "" and (.title | contains($pr)) then 0 else 1 end), .focusHistoryID]) | .[0].address // empty' <<<"$clients"
+}
+
+case $host in
+  t3)
+    if [[ -n $thread && -n $env ]]; then
+      # T3 routes the link to its running window and shows the thread.
+      xdg-open "t3code://threads/$env/$thread" >/dev/null 2>&1 &
+      sleep 0.3
+    fi
+    addr=$(by_class '^com\.t3tools\.T3Code$|t3code')
+    [[ -n $addr ]] && focus "$addr" && exit 0
+    ;;
+  antigravity-ide)
+    addr=$(by_class '^antigravity')
+    [[ -n $addr ]] && focus "$addr" && exit 0
+    ;;
+esac
+
+if [[ -n $pane ]] && command -v tmux >/dev/null; then
+  tmux select-window -t "$pane" 2>/dev/null
+  tmux select-pane -t "$pane" 2>/dev/null
+  # Move the terminal you used last onto that pane's session; with none
+  # attached, open a terminal on it.
+  client=$(tmux list-clients -F '#{client_activity} #{client_tty} #{client_pid}' 2>/dev/null | sort -rn | head -n1)
+  if [[ -n $client ]]; then
+    read -r _ tty cpid <<<"$client"
+    tmux switch-client -c "$tty" -t "$pane" 2>/dev/null
+    [[ $cpid =~ ^[0-9]+$ ]] && agent_pid=$cpid
+    host_pid=0   # the tmux server's pid has no window
+  else
+    sess=$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null)
+    if [[ -n $sess ]]; then
+      setsid -f xdg-terminal-exec tmux attach -t "$sess" >/dev/null 2>&1
+      exit 0
+    fi
+  fi
+fi
+
+# Walk up from the agent (or the terminal pid the hook saw) to a window owner.
+for start in "$host_pid" "$agent_pid"; do
+  pid=$start
+  for _ in $(seq 1 40); do
+    [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]] || break
+    addr=$(by_pid "$pid")
+    if [[ -n $addr ]]; then
+      focus "$addr"
+      exit 0
+    fi
+    pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null)
+  done
+done
+exit 0

@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Read one health sample from a server over SSH and print it as one JSON line.
+#
+#   island-vps <user@host> [port] [identity-file]
+#
+# Key-based auth only (BatchMode): it never asks for or stores a password.
+# The connection is multiplexed (ControlMaster) and kept warm for 5 minutes,
+# so a sample every few seconds costs one round trip, not a handshake.
+# The remote side runs a fixed, read-only POSIX sh script (below): it reads
+# /proc, df and ps. Nothing is installed or changed on the server.
+set -u
+
+target=${1:-}
+port=${2:-22}
+identity=${3:-}
+
+fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 0; }
+
+[[ $target =~ ^([A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._:-]{1,253}$ ]] || fail "bad target"
+[[ $target == -* ]] && fail "bad target"
+[[ $port =~ ^[0-9]{1,5}$ ]] || fail "bad port"
+
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/neger7lost-island
+mkdir -p -m 700 "$runtime"
+
+opts=(-T -p "$port"
+  -o BatchMode=yes -o ConnectTimeout=6
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=2
+  -o StrictHostKeyChecking=accept-new
+  -o ControlMaster=auto -o "ControlPath=$runtime/ssh-%C" -o ControlPersist=300
+  -o LogLevel=ERROR)
+if [[ -n $identity ]]; then
+  identity=${identity/#\~/$HOME}
+  [[ -r $identity ]] || fail "identity file not readable"
+  opts+=(-i "$identity" -o IdentitiesOnly=yes)
+fi
+
+read -r -d '' remote <<'REMOTE'
+export LC_ALL=C
+cpu() { awk '/^cpu /{t=0; for(i=2;i<=NF;i++) t+=$i; print t, $5+$6}' /proc/stat; }
+net() { awk -F'[: ]+' 'NR>2 && $2 !~ /^(lo|veth|docker|br-|virbr|cni|flannel|tailscale)/ {rx+=$3; tx+=$11} END{printf "%d %d\n", rx, tx}' /proc/net/dev; }
+s() { printf '%s' "$1" | tr -cd 'A-Za-z0-9 ._:/()+-' | cut -c1-"${2:-60}"; }
+set -- $(cpu); t1=$1; i1=$2
+set -- $(net); r1=$1; x1=$2
+sleep 1
+set -- $(cpu); t2=$1; i2=$2
+set -- $(net); r2=$1; x2=$2
+dt=$((t2 - t1)); [ "$dt" -gt 0 ] || dt=1
+cpu_pct=$(awk -v d="$dt" -v i="$((i2 - i1))" 'BEGIN{printf "%.1f", (1 - i/d) * 100}')
+mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} END{printf "%d %d %d %d", t, a, st, sf}' /proc/meminfo)
+set -- $mem; mt=$1; ma=$2; st=$3; sf=$4
+read -r l1 l5 l15 procs _ < /proc/loadavg
+up=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+os=""; [ -r /etc/os-release ] && os=$(. /etc/os-release; printf '%s' "${PRETTY_NAME:-$NAME}")
+host=$(hostname 2>/dev/null || cat /etc/hostname)
+kernel=$(uname -r)
+disks=$(timeout 5 df -P -k -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | awk 'NR>1 && $1 !~ /^(none|udev|shm)$/ && $6 !~ /^\/(tmp|run|snap|proc|sys|dev)(\/|$)/ && !seen[$1]++ {printf "%s{\"mount\":\"%s\",\"size\":%d,\"used\":%d}", (n++?",":""), $6, $2, $3} n>=4{exit}' | tr -cd 'A-Za-z0-9 ._:/{}",-')
+top=$(ps -eo comm=,pcpu=,pmem= --sort=-pcpu 2>/dev/null | head -4 | awk '{gsub(/[^A-Za-z0-9._:-]/, "", $1); printf "%s{\"name\":\"%s\",\"cpu\":%.1f,\"mem\":%.1f}", (n++?",":""), substr($1,1,24), $2, $3}')
+failed=-1; fnames=""
+if command -v systemctl >/dev/null 2>&1; then
+  failed=$(timeout 3 systemctl --failed --no-legend --plain 2>/dev/null | grep -c .)
+  fnames=$(timeout 3 systemctl --failed --no-legend --plain 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}' | head -3 | tr '\n' ' ')
+fi
+docker=-1; if command -v docker >/dev/null 2>&1 && d=$(timeout 2 docker ps -q 2>/dev/null); then docker=$(printf '%s' "$d" | grep -c .); fi
+reboot=false; [ -f /var/run/reboot-required ] && reboot=true
+# The agents' own state file (written by the island hooks on this server):
+# its sessions (minus any whose agent process is gone) and its last events.
+# Read only; a missing file or missing python3 just means no sessions.
+sess=$(python3 -c 'import json, os, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    ss = {k: v for k, v in (d.get("sessions") or {}).items()
+          if not (isinstance(v, dict) and isinstance(v.get("pid"), int) and v["pid"] > 0 and not os.path.exists("/proc/%d" % v["pid"]))}
+    print(json.dumps({"sessions": ss, "events": (d.get("events") or [])[-12:]}))
+except Exception:
+    print("{}")' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/neger7lost-island/state.json" 2>/dev/null)
+case "$sess" in "{"*"}") ;; *) sess='{}' ;; esac
+printf '{"ok":true,"host":"%s","os":"%s","kernel":"%s","uptime":%s,"cores":%s,"cpu":%s,"load":[%s,%s,%s],"procs":"%s","mem":{"total":%s,"available":%s},"swap":{"total":%s,"free":%s},"disks":[%s],"net":{"rx":%s,"tx":%s},"top":[%s],"failedUnits":%s,"failedNames":"%s","containers":%s,"rebootRequired":%s,"agents":%s}\n' \
+  "$(s "$host" 64)" "$(s "$os" 60)" "$(s "$kernel" 40)" "${up:-0}" "${cores:-1}" "$cpu_pct" "$l1" "$l5" "$l15" "$(s "$procs" 16)" \
+  "$mt" "$ma" "$st" "$sf" "$disks" "$((r2 - r1))" "$((x2 - x1))" "$top" "$failed" "$(s "$fnames" 120)" "$docker" "$reboot" "$sess"
+REMOTE
+
+start=$(date +%s%3N)
+if [[ $target == local ]]; then
+  # "local" watches this machine with the same probe, no SSH.
+  out=$(timeout 20 sh -s <<<"$remote" 2>"$runtime/ssh-err-$$")
+else
+  out=$(timeout 25 ssh "${opts[@]}" -- "$target" 'sh -s' <<<"$remote" 2>"$runtime/ssh-err-$$")
+fi
+code=$?
+end=$(date +%s%3N)
+err=$(tr -cd 'A-Za-z0-9 ._:@()/,-' <"$runtime/ssh-err-$$" | head -c 200)
+rm -f "$runtime/ssh-err-$$"
+
+if [[ $code -ne 0 || $out != '{"ok":true'* ]]; then
+  [[ -z $err ]] && err="ssh exited with $code"
+  fail "$err"
+fi
+# Round trip without the 1 s sampling window on the server.
+rtt=$(( end - start - 1000 )); (( rtt < 0 )) && rtt=0
+printf '%s\n' "${out%\}},\"rtt\":$rtt}"

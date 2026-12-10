@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Keep the middle of the bar for the island.
+
+    island-bar-guard [--dry-run]
+
+The island owns the bar's center. When anything else lands in centerBegin,
+center or centerEnd, it is moved through the shell's own IPC
+(omarchy-shell shell moveBarWidget), never by editing shell.json:
+
+  - widgets the island already shows (clock, world clocks, weather, prayer
+    times) go into the tray drawer, out of sight but still there
+  - anything else goes to the start of the right section
+
+The island's slot itself is put back alone in the center. Does nothing when
+the slot isn't on the bar at all (the island then isn't meant to sit there).
+Prints a JSON list of what it moved.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+SHELL_JSON = os.path.expanduser("~/.config/omarchy/shell.json")
+SLOT = "neger7lost.island"
+ABSORBED = {"omarchy.clock", "omarchy.elsewhen", "omarchy.weather", "neger7lost.prayer-times",
+            "omarchy.indicators", "pretty.omagen"}
+CENTER = ["centerBegin", "center", "centerEnd"]
+
+
+def layout():
+    try:
+        with open(SHELL_JSON) as f:
+            return (json.load(f).get("bar") or {}).get("layout") or {}
+    except Exception:
+        return {}
+
+
+def entry_id(e):
+    return e.get("id") if isinstance(e, dict) else (e if isinstance(e, str) else None)
+
+
+def find_slot(lay):
+    for section, entries in lay.items():
+        for i, e in enumerate(entries or []):
+            if entry_id(e) == SLOT:
+                return section, i
+    return None, None
+
+
+def offender(lay):
+    """(section, index, id, target) for the first thing out of place, or None."""
+    section, index = find_slot(lay)
+    if section is None:
+        return None
+    if section != "center":
+        return section, index, SLOT, {"section": "center", "index": 0}
+    for sec in CENTER:
+        for i, e in enumerate(lay.get(sec) or []):
+            wid = entry_id(e)
+            if wid == SLOT or not wid:
+                continue
+            if wid in ABSORBED:
+                return sec, i, wid, {"section": "tray"}
+            return sec, i, wid, {"section": "right", "index": 0}
+    return None
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    moved = []
+    for _ in range(16):
+        o = offender(layout())
+        if not o:
+            break
+        sec, idx, wid, target = o
+        if dry:
+            moved.append({"id": wid, "to": target["section"]})
+            break
+        placement = dict(target, fromSection=sec, fromIndex=idx)
+        try:
+            r = subprocess.run(["omarchy-shell", "shell", "moveBarWidget", wid, json.dumps(placement)],
+                               capture_output=True, text=True, timeout=10)
+        except Exception:
+            break
+        if r.stdout.strip() != "ok":
+            break
+        moved.append({"id": wid, "to": target["section"], "absorbed": wid in ABSORBED})
+        time.sleep(0.4)  # the shell writes shell.json on its own time
+    print(json.dumps(moved))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Island hook: tell the island what an agent is doing, and let you answer
+its permission prompts from the island.
+
+    island-hook <agent> <event>   (the agent's JSON payload on stdin)
+
+Called by Claude Code, Codex, Antigravity and OpenCode hooks (installed by
+island-setup). Every event is folded into a small state file the island
+watches:
+
+    $XDG_RUNTIME_DIR/neger7lost-island/state.json
+
+A PermissionRequest from Claude Code or Codex running in a terminal waits for
+your answer on the island (Allow / Always / Deny) while the agent's own
+terminal prompt stays live: answer in either place, the other one goes away.
+If the island is not running, or you dismiss the card, the hook steps aside
+and the terminal prompt decides, exactly as without the island.
+
+Headless runs (claude -p, agy -p, codex exec, opencode run) are ignored.
+The hook never fails the agent: it always exits 0.
+"""
+import fcntl
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+AGENTS = {"claude", "codex", "antigravity", "opencode"}
+AGENT_COMMS = {
+    "claude": {"claude"},
+    "codex": {"codex"},
+    "antigravity": {"agy", "antigravity", "language_server_linux_x64", "language_server"},
+    "opencode": {"opencode", ".opencode"},
+}
+TERMINALS = {"foot", "alacritty", "kitty", "ghostty", "wezterm-gui", "konsole", "xterm",
+             "gnome-terminal-", "ptyxis", "ptyxis-agent", "tilix", "terminator", "st", "urxvt", "warp"}
+QUESTION_TOOLS = {"AskUserQuestion"}
+MAX_SESSIONS = 40
+MAX_EVENTS = 24
+STALE_MS = 12 * 3600 * 1000
+HEARTBEAT_S = 20
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+CONTROL_KEEP_NL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def clean(value, limit=240):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        value = str(value)
+    value = CONTROL.sub(" ", value).strip()
+    return value[:limit]
+
+
+def clean_block(value, limit=1600, lines=10):
+    """Multi-line text (a command, a diff): keep newlines, drop other controls."""
+    if value is None:
+        return ""
+    text = str(value).replace("\r", "")
+    out = []
+    for line in text.split("\n")[:lines]:
+        line = CONTROL_KEEP_NL.sub(" ", line)
+        out.append(line if len(line) <= 400 else line[:399] + "…")
+    if len(text.split("\n")) > lines:
+        out.append("…")
+    return "\n".join(out)[:limit]
+
+
+# ---------------------------------------------------------------- processes
+
+def proc_stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        comm = raw[raw.index("(") + 1: raw.rindex(")")]
+        rest = raw[raw.rindex(")") + 2:].split()
+        return comm, int(rest[1])
+    except Exception:
+        return None, None
+
+
+def proc_args(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+    except Exception:
+        return []
+
+
+def proc_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except Exception:
+        return ""
+
+
+def ancestors(pid, limit=40):
+    out = []
+    while pid and pid > 1 and len(out) < limit:
+        comm, ppid = proc_stat(pid)
+        if comm is None:
+            break
+        out.append((pid, comm))
+        pid = ppid
+    return out
+
+
+def find_agent_pid(agent, chain):
+    env_pid = os.environ.get("ISLAND_AGENT_PID", "")
+    if env_pid.isdigit():
+        return int(env_pid)
+    comms = AGENT_COMMS.get(agent, set())
+    for pid, comm in chain:
+        if comm in comms:
+            return pid
+        args = proc_args(pid)
+        if args and os.path.basename(args[0]) in comms:
+            return pid
+    return None
+
+
+def is_headless(agent, args):
+    if not args:
+        return False
+    flags = set(args[1:])
+    if agent in ("claude", "antigravity") and ({"-p", "--print"} & flags):
+        return True
+    if agent == "codex" and len(args) > 1 and args[1] in ("exec", "e"):
+        return True
+    if agent == "opencode" and len(args) > 1 and args[1] == "run":
+        return True
+    return False
+
+
+def host_of(chain_from_agent):
+    """Where the agent runs: t3, antigravity-ide, terminal, tmux or unknown."""
+    for pid, comm in chain_from_agent:
+        low = comm.lower()
+        if low.startswith("t3code") or low.startswith("t3-code"):
+            return "t3", pid
+        if low.startswith("antigravity"):
+            return "antigravity-ide", pid
+        if low in TERMINALS:
+            return "terminal", pid
+        if low.startswith("tmux"):
+            return "tmux", pid
+    return "unknown", None
+
+
+# ---------------------------------------------------------------- describing
+
+def rel(path, cwd):
+    if not path:
+        return ""
+    try:
+        r = os.path.relpath(str(path), cwd or "/")
+        return str(path) if r.startswith("../..") else r
+    except ValueError:
+        return str(path)
+
+
+def diff_lines(old, new, limit=5):
+    o = str(old or "").splitlines()
+    n = str(new or "").splitlines()
+    out = [f"- {l}" for l in o[:limit]]
+    if len(o) > limit:
+        out.append(f"- … +{len(o) - limit} more")
+    out += [f"+ {l}" for l in n[:limit]]
+    if len(n) > limit:
+        out.append(f"+ … +{len(n) - limit} more")
+    return "\n".join(out)
+
+
+def describe_tool(name, ti, cwd):
+    """(verb, target, detail) for the island's permission card."""
+    ti = ti if isinstance(ti, dict) else {}
+    path = ti.get("file_path") or ti.get("filePath") or ti.get("absolute_path") or ti.get("path") or ti.get("notebook_path")
+    if name in ("Bash", "shell", "exec_command", "run_shell_command", "bash"):
+        cmd = ti.get("command") or ti.get("cmd") or ""
+        if isinstance(cmd, list):
+            cmd = " ".join(str(c) for c in cmd)
+        first_line = next((l.strip() for l in str(cmd).splitlines() if l.strip()), "")
+        return "Run", clean(ti.get("description") or first_line, 80), clean_block(cmd, 1600, 10)
+    if name in ("Edit", "edit", "replace"):
+        return "Edit", rel(path, cwd), clean_block(diff_lines(ti.get("old_string") or ti.get("oldString"),
+                                                             ti.get("new_string") or ti.get("newString")))
+    if name == "MultiEdit":
+        return "Edit", rel(path, cwd), f"{len(ti.get('edits') or [])} edits"
+    if name in ("Write", "write", "write_file"):
+        content = str(ti.get("content") or "")
+        return "Write", rel(path, cwd), clean_block(content, 600, 8)
+    if name == "apply_patch":
+        patch = str(ti.get("input") or ti.get("patch") or "")
+        files = [l.split(":", 1)[1].strip() for l in patch.splitlines() if l.startswith("*** ") and ":" in l]
+        return "Patch", clean(", ".join(files) or "patch", 120), clean_block(patch, 700, 10)
+    if name in ("Read", "read", "read_file"):
+        return "Read", rel(path, cwd), ""
+    if name in ("WebFetch", "webfetch", "web_fetch"):
+        return "Fetch", clean(ti.get("url"), 160), clean(ti.get("prompt"), 200)
+    if name in ("WebSearch", "web_search"):
+        return "Search", clean(ti.get("query"), 160), ""
+    if name in ("Task", "Agent"):
+        return "Agent", clean(ti.get("description") or ti.get("subagent_type"), 120), clean_block(ti.get("prompt"), 300, 4)
+    if str(name).startswith("mcp__"):
+        parts = str(name).split("__")
+        return "Use", f"{parts[1] if len(parts) > 1 else 'mcp'} · {parts[2] if len(parts) > 2 else ''}", \
+            clean_block(json.dumps(ti, ensure_ascii=False, indent=0), 400, 6)
+    first = ""
+    for k in ("file_path", "path", "command", "url", "query", "pattern", "description"):
+        if ti.get(k):
+            first = clean(ti.get(k), 160)
+            break
+    return clean(name, 40) or "Use", first, clean_block(json.dumps(ti, ensure_ascii=False), 400, 6) if ti else ""
+
+
+def sanitize_questions(ti):
+    """AskUserQuestion's questions, bounded, for the island's card."""
+    qs = ti.get("questions") if isinstance(ti, dict) else None
+    out = []
+    for q in (qs if isinstance(qs, list) else [])[:4]:
+        if not isinstance(q, dict) or not isinstance(q.get("question"), str):
+            continue
+        opts = []
+        for o in (q.get("options") if isinstance(q.get("options"), list) else [])[:6]:
+            if isinstance(o, dict) and isinstance(o.get("label"), str):
+                opts.append({"label": clean(o["label"], 60), "description": clean(o.get("description"), 140)})
+        out.append({"question": clean(q["question"], 240), "header": clean(q.get("header"), 20),
+                    "multiSelect": q.get("multiSelect") is True, "options": opts})
+    return out
+
+
+ERROR_TEXT = {
+    "rate_limit": "Hit the rate limit. Try again in a bit.",
+    "rate_limit_error": "Hit the rate limit. Try again in a bit.",
+    "overloaded": "The model is overloaded right now.",
+    "overloaded_error": "The model is overloaded right now.",
+    "server_error": "The provider had a server error.",
+    "api_error": "The provider had a server error.",
+    "authentication_failed": "Signed out: log in to the agent again.",
+    "authentication_error": "Signed out: log in to the agent again.",
+    "billing_error": "Out of credits for this provider.",
+    "invalid_request": "The request was rejected.",
+    "context_window_exceeded": "The conversation is too long for the model.",
+    "max_output_tokens": "The reply hit its length limit.",
+    "network_error": "Lost the connection to the provider.",
+    "timeout": "The provider timed out.",
+}
+
+
+def error_text(payload, msg):
+    """A readable reason for a failed turn, not a raw error code."""
+    code = str(payload.get("error") or payload.get("error_type") or payload.get("errorType") or "").strip()
+    detail = clean(payload.get("error_details") or payload.get("errorMessage") or "", 200)
+    if code in ERROR_TEXT:
+        return ERROR_TEXT[code]
+    for k, v in ERROR_TEXT.items():
+        if code and k in code.lower():
+            return v
+    return msg or detail or clean(code, 200) or "Stopped with an error"
+
+
+def normalize(agent, event, payload, cwd):
+    """(state, level, quiet, message, request-or-None)
+
+    state: working | waiting | idle | ended
+    level: None | permission | input | done | error
+    """
+    msg = clean(payload.get("message") or payload.get("title") or "")
+    tool = clean(payload.get("tool_name") or payload.get("toolName") or payload.get("tool") or "", 80)
+    ti = payload.get("tool_input") or payload.get("toolInput") or payload.get("args") or {}
+    e = event
+
+    if e == "SessionStart":
+        # Auto-compaction restarts the session mid-turn: that is not a finish.
+        if str(payload.get("source") or "") == "compact":
+            return None, None, True, "", None
+        return "idle", None, True, "", None
+    if e == "SessionEnd":
+        return "ended", None, True, "", None
+    if e == "PreCompact":
+        # Only compaction inside a turn means work; a manual /compact between
+        # turns has no Stop after it, so it must not leave "working" behind.
+        if str(payload.get("trigger") or "") == "auto":
+            return "working", None, True, "", None
+        return None, None, True, "", None
+    if e == "PostCompact":
+        return None, None, True, "", None
+    if e in ("UserPromptSubmit", "PreInvocation", "busy", "SubagentStart"):
+        return "working", None, True, "", None
+    if e == "retry":
+        # OpenCode retrying after a provider error: still working, say why.
+        return "working", None, True, clean("Retrying: " + str(payload.get("message") or payload.get("error") or "provider error"), 200), None
+    if e == "interrupted":
+        # OpenCode stopped a run: by you (quietly) or by shutdown / inactivity (an error).
+        reason = str(payload.get("reason") or "")
+        if reason in ("shutdown", "inactivity"):
+            return "idle", "error", False, "Stopped: " + reason, None
+        return "idle", None, True, "", None
+    if e == "AskQuestion":
+        # Claude asks you something (AskUserQuestion): the island can answer.
+        qs = sanitize_questions(ti)
+        if not qs:
+            return None, None, True, "", None
+        return "waiting", "input", False, qs[0]["question"], {"kind": "question", "tool": tool, "verb": "Question",
+                                                               "target": qs[0]["header"], "detail": "", "questions": qs}
+    if e in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied", "permission.replied"):
+        if tool in QUESTION_TOOLS and e == "PreToolUse":
+            return None, None, True, "", None  # the AskQuestion hook handles it
+        verb, target, _ = describe_tool(tool, ti, cwd)
+        return "working", None, True, (f"{verb} {target}".strip() if tool else ""), None
+    if e in ("PermissionRequest", "permission.asked"):
+        if tool in QUESTION_TOOLS:
+            qs = ti.get("questions") if isinstance(ti, dict) else None
+            first = qs[0] if isinstance(qs, list) and qs and isinstance(qs[0], dict) else {}
+            # The AskQuestion hook already rang for this one.
+            return "waiting", "input", True, clean(first.get("question") or ti.get("question") or "Has a question for you"), None
+        verb, target, detail = describe_tool(tool, ti, cwd)
+        if e == "permission.asked" and not target:
+            target = clean(payload.get("message"), 160)
+        req = {"tool": tool, "verb": verb, "target": target, "detail": detail}
+        return "waiting", "permission", False, clean(f"{verb} {target}".strip()), req
+    if e == "Notification":
+        ntype = str(payload.get("notification_type") or "")
+        low = msg.lower()
+        if ntype == "permission_prompt" or "permission" in low:
+            return "waiting", "permission", False, msg, None
+        if ntype == "idle_prompt" or "waiting for your input" in low:
+            # Claude sends this a minute after a turn ends, also one ended by
+            # Esc / Ctrl+C or a denied permission (which send no Stop): the
+            # session is idle. Quietly: a finish already rang its own chime.
+            return "idle", None, True, "", None
+        if ntype == "elicitation_dialog" or "question" in low:
+            return "waiting", "input", False, msg, None
+        return None, None, True, msg, None
+    if e == "Elicitation":
+        return "waiting", "input", False, msg or "Has a question for you", None
+    if e == "SubagentStop":
+        return "working", None, True, "", None
+    if e in ("Stop", "idle"):
+        if agent == "antigravity":
+            # Antigravity's Stop says how the run ended.
+            if payload.get("fullyIdle") is False:
+                return None, None, True, "", None
+            reason = str(payload.get("terminationReason") or "")
+            out = clean(payload.get("finalModelOutput") or "", 240)
+            if payload.get("error") or reason.endswith("ERROR") or "MAX_" in reason:
+                return "idle", "error", False, error_text(payload, clean(payload.get("error") or reason, 200)), None
+            if "CANCEL" in reason:
+                return "idle", None, True, "", None
+            return "idle", "done", False, out, None
+        last = clean(payload.get("last_assistant_message") or payload.get("lastMessage") or "", 240)
+        if agent == "codex" and not last:
+            # Codex has no error / interrupt event: a Stop with nothing said is
+            # an aborted turn, not a finish.
+            return "idle", None, True, "", None
+        return "idle", "done", False, last, None
+    if e in ("StopFailure", "error"):
+        return "idle", "error", False, error_text(payload, msg), None
+    return None, None, True, "", None
+
+
+# ---------------------------------------------------------------- state file
+
+def state_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = os.path.join(runtime, "neger7lost-island")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+            return data
+    except Exception:
+        pass
+    return {"v": 1, "seq": 0, "sessions": {}, "events": []}
+
+
+T3_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+# Delegated sub-threads have longer ids ("thread:delegated-task:..."): kept to
+# match T3's run list; a click opens their parent thread instead.
+T3_THREAD = re.compile(r"^[A-Za-z0-9:%._-]{8,300}$")
+
+
+def t3_thread_of_session(base, sid):
+    """T3 records each agent's own session id next to its thread: the only way
+    to find the thread of an OpenCode session (one server serves them all)."""
+    if not sid:
+        return ""
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{os.path.join(base, 'userdata', 'statev2.sqlite')}?mode=ro", uri=True, timeout=0.3)
+        row = con.execute(
+            "SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+            "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? ORDER BY updated_at DESC LIMIT 1",
+            (sid,)).fetchone()
+        con.close()
+        return str(row[0]) if row and T3_ID.match(str(row[0])) else ""
+    except Exception:
+        return ""
+
+
+def t3_thread(sid=""):
+    """(thread id, environment id) of the T3 Code thread this agent runs in."""
+    base = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
+    thread = t3_thread_of_session(base, sid) or os.environ.get("T3CODE_THREAD_ID", "").strip()
+    try:
+        with open(os.path.join(base, "userdata", "environment-id")) as f:
+            env = f.read(80).strip()
+    except OSError:
+        env = ""
+    if not (T3_THREAD.match(thread) and T3_ID.match(env)):
+        return "", ""
+    return thread, env
+
+
+def alive(pid):
+    return isinstance(pid, int) and os.path.exists(f"/proc/{pid}")
+
+
+def island_running(d):
+    try:
+        return time.time() - os.path.getmtime(os.path.join(d, "alive")) < HEARTBEAT_S
+    except OSError:
+        return False
+
+
+def update(d, key, info, state, level, quiet, message, request=None, clear_request=None, soft=False, background=False):
+    """Fold one event into state.json under the lock; returns its seq.
+
+    soft: a tool starting (PreToolUse) never moves a session out of waiting:
+          it races the permission request for that same tool.
+    background: a sub-agent's tool call after the turn ended does not make
+          the session "working" again.
+    """
+    path = os.path.join(d, "state.json")
+    with open(os.path.join(d, "state.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_state(path)
+        t = now_ms()
+        data["seq"] = int(data.get("seq") or 0) + 1
+        seq = data["seq"]
+        sessions = data["sessions"]
+
+        if state == "ended":
+            sessions.pop(key, None)
+        else:
+            s = sessions.get(key) or {"since": t}
+            prev = s.get("state")
+            # "Finished" only after real work: OpenCode reports idle twice and
+            # a Stop can follow a Stop; neither should ring again.
+            if level == "done" and prev == "idle":
+                level = None
+            if soft and prev == "waiting":
+                state = None
+            if background and prev == "idle":
+                state = None
+            # The same ask again (Claude's permission Notification after its
+            # PermissionRequest): don't ring twice or lose the useful message.
+            if level in ("permission", "input") and prev == "waiting" and request is None \
+                    and (s.get("attention") or {}).get("level") == level:
+                level, state, message = None, None, ""
+            # An answer only moves the session on if it is still waiting on
+            # that same request (the agent may already have moved past it).
+            if clear_request and (s.get("request") or {}).get("id") != clear_request:
+                state = None
+            if state and state != prev:
+                s["since"] = t
+            s.update(info)
+            s["updated"] = t
+            if state:
+                s["state"] = state
+            if message or level:
+                s["message"] = message
+            if level:
+                s["attention"] = {"seq": seq, "level": level, "quiet": bool(quiet), "message": message, "at": t}
+            elif state == "working":
+                s.pop("attention", None)
+            if request:
+                s["request"] = request
+            elif state and state != "waiting":
+                s.pop("request", None)
+            sessions[key] = s
+
+        if level:
+            events = data.get("events") or []
+            events.append({"seq": seq, "key": key, "agent": info.get("agent"), "host": info.get("host"),
+                           "level": level, "quiet": bool(quiet), "message": message, "at": t,
+                           "project": sessions.get(key, {}).get("project", "")})
+            data["events"] = events[-MAX_EVENTS:]
+
+        for k in list(sessions):
+            if k == key:
+                continue
+            s = sessions[k]
+            if t - int(s.get("updated") or 0) > STALE_MS or (s.get("pid") and not alive(s.get("pid"))):
+                del sessions[k]
+        if len(sessions) > MAX_SESSIONS:
+            for k in sorted(sessions, key=lambda k: sessions[k].get("updated", 0))[:len(sessions) - MAX_SESSIONS]:
+                del sessions[k]
+
+        tmp = path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+        return seq
+
+
+# ---------------------------------------------------------------- answering
+
+def always_summary(suggestions):
+    """What "Always" would grant, in a few words, from Claude's suggestions."""
+    parts = []
+    for sug in suggestions if isinstance(suggestions, list) else []:
+        if not isinstance(sug, dict):
+            continue
+        t = sug.get("type")
+        if t in ("addRules", "replaceRules"):
+            for r in sug.get("rules") or []:
+                if isinstance(r, dict):
+                    tool = clean(r.get("toolName"), 30)
+                    content = clean(r.get("ruleContent"), 60)
+                    parts.append(f"{tool}({content})" if content else tool)
+        elif t == "setMode":
+            parts.append("mode: " + clean(sug.get("mode"), 30))
+        elif t == "addDirectories":
+            parts += ["dir: " + clean(x, 60) for x in (sug.get("directories") or [])[:2]]
+    return clean(", ".join(p for p in parts if p), 160)
+
+
+def still_waiting(d, key, req_id):
+    """False once the agent moved past this request (answered in its own UI)."""
+    s = load_state(os.path.join(d, "state.json")).get("sessions", {}).get(key) or {}
+    return s.get("state") == "waiting" and (s.get("request") or {}).get("id") == req_id
+
+
+def wait_for_answer(d, req_id, key, limit_s=None):
+    """Block until the island answers this request, or step aside (None):
+    the island is gone, the agent moved on, our parent went away, or (for a
+    question) the time limit passed."""
+    reply = os.path.join(d, "replies", req_id)
+    os.makedirs(os.path.dirname(reply), mode=0o700, exist_ok=True)
+    parent = os.getppid()
+    started = time.time()
+    tick = 0
+    while True:
+        if os.path.exists(reply):
+            try:
+                with open(reply) as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+            try:
+                os.remove(reply)
+            except OSError:
+                pass
+            if not isinstance(data, dict) or data.get("behavior") not in ("allow", "always", "deny", "answer"):
+                return None
+            return data
+        tick += 1
+        if os.getppid() != parent or not island_running(d):
+            return None
+        if limit_s and time.time() - started > limit_s:
+            return None
+        if tick % 7 == 0 and not still_waiting(d, key, req_id):
+            return None
+        time.sleep(0.15)
+
+
+def main():
+    intact = True
+    if len(sys.argv) < 3:
+        return
+    agent, event = sys.argv[1], sys.argv[2]
+    if agent not in AGENTS:
+        return
+    try:
+        raw = sys.stdin.read(8_000_001) if not sys.stdin.isatty() else ""
+        intact = len(raw) <= 8_000_000
+        payload = json.loads(raw) if raw.strip() and intact else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
+        payload = {}
+        intact = False
+
+    chain = ancestors(os.getppid())
+    agent_pid = find_agent_pid(agent, chain)
+    if agent_pid and is_headless(agent, proc_args(agent_pid)):
+        return
+    host, host_pid = host_of(ancestors(agent_pid)[1:] if agent_pid else chain)
+    # T3 Code's server can run as plain node (on a server, `t3 serve`): its
+    # agents still carry their thread in the environment.
+    if host == "unknown" and T3_ID.match(os.environ.get("T3CODE_THREAD_ID", "")):
+        host = "t3"
+    if os.environ.get("ISLAND_TEST_HOST") == "unknown":  # tests only
+        host = "unknown"
+    # A detached agent (the OpenCode server) has no window in its parent chain;
+    # its launcher tells us where it runs instead.
+    if host == "unknown" and os.environ.get("ISLAND_HOST") in ("t3", "terminal", "tmux", "antigravity-ide"):
+        host = os.environ["ISLAND_HOST"]
+    if os.environ.get("ISLAND_TEST_HOST") in ("terminal", "t3"):  # tests only
+        host = os.environ["ISLAND_TEST_HOST"]
+    cwd = clean(payload.get("cwd") or payload.get("directory") or (proc_cwd(agent_pid) if agent_pid else ""), 400)
+
+    state, level, quiet, message, request = normalize(agent, event, payload, cwd)
+    if state is None and level is None:
+        return
+
+    sid = clean(payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId")
+                or payload.get("thread_id") or payload.get("id") or "", 80)
+    if not sid:
+        sid = f"pid{agent_pid}" if agent_pid else "default"
+    key = f"{agent}:{sid}"
+    info = {
+        "agent": agent, "sid": sid, "host": host, "cwd": cwd,
+        "project": clean(os.path.basename(cwd.rstrip("/")) or cwd, 80),
+        "pid": agent_pid, "hostPid": host_pid,
+        "tmuxPane": clean(os.environ.get("TMUX_PANE", ""), 20),
+    }
+    # Inside T3 Code each agent knows its thread: clicking it opens that exact
+    # thread (t3code://threads/<environment>/<thread>), not just the window.
+    if host == "t3":
+        thread, env = t3_thread(sid)
+        if thread and env:
+            info["t3Thread"], info["t3Env"] = thread, env
+    d = state_dir()
+
+    # The island can answer: Claude Code / Codex in a terminal (T3 Code and
+    # the IDEs have their own prompt UI), OpenCode through its plugin.
+    # Claude Code races hooks against its own prompt, in a terminal and inside
+    # T3 Code alike ("whichever decides first applies"); Codex only in a
+    # terminal; OpenCode through its plugin.
+    # Only a request we could read in full, with a tool name, can be answered here.
+    answerable = (request is not None and intact and bool(request.get("tool")) and island_running(d) and (
+        (event == "PermissionRequest" and (agent == "claude" or (agent == "codex" and host != "t3")))
+        or (event == "AskQuestion" and agent == "claude")
+        or (event == "permission.asked" and agent == "opencode")))
+    if answerable:
+        req_id = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("ISLAND_REQUEST_ID", "")) or f"{agent}-{os.getpid()}-{int(time.time())}"
+        request.update({
+            "id": req_id[:80],
+            "hookPid": int(os.environ.get("ISLAND_WAITER_PID", "0") or 0) or os.getpid(),
+            "canAlways": agent in ("claude", "opencode") and (agent == "opencode" or isinstance(payload.get("permission_suggestions"), list)),
+            "always": always_summary(payload.get("permission_suggestions")) if agent == "claude" else "",
+        })
+    elif request is not None:
+        request = None
+
+    update(d, key, info, state, level, quiet, message, request=request,
+           soft=(event == "PreToolUse"),
+           background=(event in ("PreToolUse", "PostToolUse") and bool(payload.get("agent_id"))))
+    if not answerable:
+        return
+
+    if os.environ.get("ISLAND_NO_WAIT") == "1":
+        return  # the OpenCode plugin waits for the answer itself
+
+    # If the agent answers in its own terminal it kills this hook: the request
+    # is over, so stop showing it (working: it was allowed, or Claude's
+    # idle_prompt settles it a minute after a deny), then leave quietly.
+    def answered_elsewhere(*_):
+        try:
+            update(d, key, info, "working", None, True, "", clear_request=request["id"])
+        finally:
+            os._exit(0)
+    signal.signal(signal.SIGTERM, answered_elsewhere)
+    reply = wait_for_answer(d, request["id"], key, limit_s=120 if event == "AskQuestion" else None)
+    if reply is None:
+        return
+    verdict = reply["behavior"]
+
+    if event == "AskQuestion":
+        answers = valid_answers(payload.get("tool_input"), reply.get("picks"))
+        if not answers:
+            return
+        update(d, key, info, "working", None, True, "", clear_request=request["id"])
+        out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                      "updatedInput": {**payload["tool_input"], "answers": answers}}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+        return
+
+    if verdict == "answer":
+        return
+    update(d, key, info, "working", None, True, "", clear_request=request["id"])
+    if verdict in ("allow", "always"):
+        decision = {"behavior": "allow"}
+        if verdict == "always" and agent == "claude" and isinstance(payload.get("permission_suggestions"), list):
+            decision["updatedPermissions"] = payload["permission_suggestions"]
+    else:
+        decision = {"behavior": "deny"}
+        if agent == "claude":
+            decision["message"] = "Denied from the island."
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}) + "\n")
+    sys.stdout.flush()
+
+
+def valid_answers(tool_input, picks):
+    """Turn the island's picks (option indexes per question) into Claude's
+    answers: question text -> label, several joined with ", " (multi-select)."""
+    if not isinstance(tool_input, dict) or not isinstance(picks, list):
+        return None
+    questions = [q for q in (tool_input.get("questions") or []) if isinstance(q, dict) and isinstance(q.get("question"), str)]
+    if not questions or len(picks) != len(questions[:4]):
+        return None
+    out = {}
+    for q, pick in zip(questions, picks):
+        opts = [o for o in (q.get("options") or []) if isinstance(o, dict) and isinstance(o.get("label"), str)]
+        if not isinstance(pick, list) or not pick:
+            return None
+        idx = sorted({i for i in pick if isinstance(i, int) and 0 <= i < len(opts)})
+        if len(idx) != len(pick) or (len(idx) > 1 and q.get("multiSelect") is not True):
+            return None
+        out[q["question"]] = ", ".join(opts[i]["label"] for i in idx)
+    return out
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    finally:
+        # Antigravity reads a JSON object from every hook's stdout.
+        if len(sys.argv) > 1 and sys.argv[1] == "antigravity":
+            sys.stdout.write("{}\n")
+    sys.exit(0)

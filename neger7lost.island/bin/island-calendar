@@ -1,0 +1,1093 @@
+#!/usr/bin/env python3
+"""Your calendars for the island, from their private iCal (ICS) links.
+
+    island-calendar                 print upcoming events as JSON (fetches when due)
+    island-calendar --force         fetch every calendar now
+    island-calendar add <url> [name] [color]
+    island-calendar remove <name>
+    island-calendar list            names and status (links are never printed)
+
+Google Calendar: Settings → Settings for my calendars → (a calendar) →
+Integrate calendar → "Secret address in iCal format".
+Outlook / Microsoft 365: Settings → Calendar → Shared calendars → Publish a
+calendar → ICS link. Each link is a read-only, private address: it is kept in
+~/.config/omarchy/neger7lost-island-calendars.json (mode 600) and only ever
+sent to that calendar's own server, over HTTPS, at most every 10 minutes.
+
+Pure standard library: ICS parsing, time zones (zoneinfo, with Windows zone
+names and "(UTC+01:00) …" labels mapped, and VTIMEZONE rules otherwise) and
+recurring events (RRULE, EXDATE, RECURRENCE-ID) are handled here. Events from
+a week ago to 60 days ahead are printed, soonest first.
+"""
+import calendar as _calendar
+import datetime as dt
+import functools
+import hashlib
+import html
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config", "omarchy", "neger7lost-island-calendars.json")
+# Events typed into the island itself: private, never sent anywhere.
+EVENTS_FILE = os.path.join(HOME, ".config", "omarchy", "neger7lost-island-events.json")
+LOCAL_NAME = "My events"
+LOCAL_COLOR = "#a78bfa"
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "neger7lost-island", "calendars")
+REFRESH_S = 600
+STALE_S = 7 * 86400          # a link failing for this long stops showing its saved events
+MAX_BYTES = 30_000_000
+PAST_DAYS, AHEAD_DAYS = 7, 60
+MAX_EVENTS = 800             # IslandModel.parseCalendar reads at most 800
+COLORS = ["#60a5fa", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb923c"]
+
+WINDOWS_ZONES = {
+    "Morocco Standard Time": "Africa/Casablanca", "UTC": "UTC", "Coordinated Universal Time": "UTC",
+    "GMT Standard Time": "Europe/London", "Greenwich Standard Time": "Atlantic/Reykjavik",
+    "W. Europe Standard Time": "Europe/Berlin", "Romance Standard Time": "Europe/Paris",
+    "Central Europe Standard Time": "Europe/Budapest", "Central European Standard Time": "Europe/Warsaw",
+    "E. Europe Standard Time": "Europe/Chisinau", "FLE Standard Time": "Europe/Kiev",
+    "GTB Standard Time": "Europe/Bucharest", "Turkey Standard Time": "Europe/Istanbul",
+    "Russian Standard Time": "Europe/Moscow", "Egypt Standard Time": "Africa/Cairo",
+    "South Africa Standard Time": "Africa/Johannesburg", "W. Central Africa Standard Time": "Africa/Lagos",
+    "E. Africa Standard Time": "Africa/Nairobi", "Jordan Standard Time": "Asia/Amman",
+    "Middle East Standard Time": "Asia/Beirut",
+    "Arabian Standard Time": "Asia/Dubai", "Arab Standard Time": "Asia/Riyadh", "Arabic Standard Time": "Asia/Baghdad",
+    "Israel Standard Time": "Asia/Jerusalem", "Iran Standard Time": "Asia/Tehran", "Pakistan Standard Time": "Asia/Karachi",
+    "India Standard Time": "Asia/Kolkata", "Nepal Standard Time": "Asia/Kathmandu", "Bangladesh Standard Time": "Asia/Dhaka",
+    "SE Asia Standard Time": "Asia/Bangkok", "China Standard Time": "Asia/Shanghai", "Singapore Standard Time": "Asia/Singapore",
+    "Taipei Standard Time": "Asia/Taipei", "W. Australia Standard Time": "Australia/Perth",
+    "Tokyo Standard Time": "Asia/Tokyo", "Korea Standard Time": "Asia/Seoul", "AUS Eastern Standard Time": "Australia/Sydney",
+    "E. Australia Standard Time": "Australia/Brisbane", "New Zealand Standard Time": "Pacific/Auckland",
+    "Eastern Standard Time": "America/New_York", "Central Standard Time": "America/Chicago",
+    "Mountain Standard Time": "America/Denver", "Pacific Standard Time": "America/Los_Angeles",
+    "US Mountain Standard Time": "America/Phoenix", "Atlantic Standard Time": "America/Halifax",
+    "Alaskan Standard Time": "America/Anchorage", "Central Standard Time (Mexico)": "America/Mexico_City",
+    "SA Pacific Standard Time": "America/Bogota", "E. South America Standard Time": "America/Sao_Paulo",
+    "Argentina Standard Time": "America/Argentina/Buenos_Aires",
+    "Canada Central Standard Time": "America/Regina", "Hawaiian Standard Time": "Pacific/Honolulu",
+}
+# Outlook also writes zones as their display label, "(UTC+01:00) Amsterdam,
+# Berlin, …": the first place named picks the zone.
+LABEL_ZONES = [
+    ("coordinated universal time", "UTC"), ("casablanca", "Africa/Casablanca"),
+    ("dublin", "Europe/London"), ("monrovia", "Atlantic/Reykjavik"),
+    ("amsterdam", "Europe/Berlin"), ("belgrade", "Europe/Budapest"), ("brussels", "Europe/Paris"),
+    ("sarajevo", "Europe/Warsaw"), ("west central africa", "Africa/Lagos"),
+    ("athens", "Europe/Bucharest"), ("cairo", "Africa/Cairo"), ("helsinki", "Europe/Kiev"),
+    ("jerusalem", "Asia/Jerusalem"), ("harare", "Africa/Johannesburg"), ("amman", "Asia/Amman"),
+    ("beirut", "Asia/Beirut"), ("istanbul", "Europe/Istanbul"), ("moscow", "Europe/Moscow"),
+    ("kuwait", "Asia/Riyadh"), ("baghdad", "Asia/Baghdad"), ("nairobi", "Africa/Nairobi"),
+    ("tehran", "Asia/Tehran"), ("abu dhabi", "Asia/Dubai"), ("islamabad", "Asia/Karachi"),
+    ("chennai", "Asia/Kolkata"), ("kathmandu", "Asia/Kathmandu"), ("dhaka", "Asia/Dhaka"),
+    ("bangkok", "Asia/Bangkok"), ("beijing", "Asia/Shanghai"), ("kuala lumpur", "Asia/Singapore"),
+    ("taipei", "Asia/Taipei"), ("perth", "Australia/Perth"), ("osaka", "Asia/Tokyo"),
+    ("seoul", "Asia/Seoul"), ("brisbane", "Australia/Brisbane"), ("canberra", "Australia/Sydney"),
+    ("auckland", "Pacific/Auckland"), ("eastern time", "America/New_York"),
+    ("central time", "America/Chicago"), ("mountain time", "America/Denver"),
+    ("arizona", "America/Phoenix"), ("pacific time", "America/Los_Angeles"),
+    ("atlantic time", "America/Halifax"), ("alaska", "America/Anchorage"),
+    ("hawaii", "Pacific/Honolulu"), ("guadalajara", "America/Mexico_City"),
+    ("bogota", "America/Bogota"), ("brasilia", "America/Sao_Paulo"),
+    ("city of buenos aires", "America/Argentina/Buenos_Aires"), ("buenos aires", "America/Argentina/Buenos_Aires"),
+    ("saskatchewan", "America/Regina"),
+]
+DAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+_URLCH = r"[^\s\"'<>\\\]]"
+LINK = re.compile(r"https://(?:meet\.google\.com/[a-z0-9-]+"
+                  r"|teams\.microsoft\.com/(?:l/meetup-join|meet)/" + _URLCH + "+"
+                  r"|teams\.live\.com/meet/" + _URLCH + "+"
+                  r"|(?:[a-z0-9-]+\.)*zoom\.us/(?:j|my|w)/" + _URLCH + "+)", re.I)
+# Google wraps links in descriptions in a redirect; Outlook in Safe Links.
+WRAPPED = re.compile(r"https://(?:www\.google\.com/url\?(?:[^\s\"'<>]*?&)?q|[a-z0-9.-]*safelinks\.protection\.outlook\.com/\?(?:[^\s\"'<>]*?&)?url)=([^&\s\"'<>]+)[^\s\"'<>]*", re.I)
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+ALLDAY_FLAGS = ("X-MICROSOFT-CDO-ALLDAYEVENT", "X-MICROSOFT-MSNCALENDAR-ALLDAYEVENT")
+
+DEAD_LINK = "This link no longer works — publish or reset it again"
+DENIED = "Access denied (your organization may block publishing)"
+WEB_PAGE = "This is a web page, not an iCal calendar — copy the ICS link"
+
+
+def clean(s, n=160):
+    return CONTROL.sub(" ", str(s or "")).strip()[:n]
+
+
+# ---------------------------------------------------------------- config
+
+def load_events():
+    try:
+        with open(EVENTS_FILE) as f:
+            data = json.load(f)
+        return [e for e in (data.get("events") if isinstance(data, dict) else None) or []
+                if isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("start"), (int, float))]
+    except Exception:
+        return []
+
+
+def save_events(evs):
+    os.makedirs(os.path.dirname(EVENTS_FILE), exist_ok=True)
+    tmp = EVENTS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"events": evs}, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, EVENTS_FILE)
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            data = json.load(f)
+        cals = data.get("calendars") if isinstance(data, dict) else None
+        return [c for c in (cals or []) if isinstance(c, dict) and str(c.get("url", "")).startswith("https://")]
+    except Exception:
+        return []
+
+
+def save_config(cals):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"calendars": cals}, f, indent=2)
+    os.replace(tmp, CONFIG)
+    os.chmod(CONFIG, 0o600)
+
+
+def https_url(url):
+    """webcal:// and webcals:// are https:// in disguise."""
+    url = url.strip()
+    return re.sub(r"^webcals?://", "https://", url, flags=re.I)
+
+
+def same_url_key(url):
+    """One key per calendar link: scheme and host are case-insensitive."""
+    p = urllib.parse.urlsplit(https_url(url))
+    host = (p.hostname or "") + (f":{p.port}" if p.port and p.port != 443 else "")
+    return f"https://{host.lower()}{p.path or '/'}" + (f"?{p.query}" if p.query else "")
+
+
+def guess_name(url):
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if "google" in host:
+        return "Google"
+    if "outlook" in host or "office" in host or "live.com" in host:
+        return "Microsoft"
+    if "icloud" in host:
+        return "iCloud"
+    parts = [p for p in host.split(".") if p]
+    if not parts or ":" in host or host == "localhost" or all(p.isdigit() for p in parts):
+        return "Calendar"
+    if len(parts) > 2 and parts[-2] in ("co", "com", "org", "net", "ac", "gov", "edu"):
+        return parts[-3].capitalize()
+    return parts[-2].capitalize() if len(parts) > 1 else "Calendar"
+
+
+# ---------------------------------------------------------------- fetching
+
+class FetchError(Exception):
+    pass
+
+
+class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only to HTTPS, and knows Outlook's dead-link page."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if "errorfe.aspx" in newurl.lower():
+            raise FetchError(DEAD_LINK)
+        if not newurl.lower().startswith("https://"):
+            raise FetchError("The calendar redirected away from HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def http_message(code):
+    if code in (404, 410, 417):
+        return DEAD_LINK
+    if code in (401, 403):
+        return DENIED
+    return f"The calendar server answered {code}"
+
+
+def cache_path(url):
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+    return os.path.join(CACHE, hashlib.sha256(url.encode()).hexdigest()[:24] + ".ics")
+
+
+def download(url):
+    opener = urllib.request.build_opener(_HttpsRedirects)
+    req = urllib.request.Request(url, headers={"User-Agent": "omarchy-island-calendar/1.0", "Accept": "text/calendar"})
+    with opener.open(req, timeout=20) as r:
+        if not r.geturl().startswith("https://"):
+            raise FetchError("The calendar redirected away from HTTPS")
+        if "errorfe.aspx" in r.geturl().lower():
+            raise FetchError(DEAD_LINK)
+        body = r.read(MAX_BYTES + 1)
+        ctype = (r.headers.get_content_type() or "").lower()
+        charset = r.headers.get_content_charset() or "utf-8"
+    if len(body) > MAX_BYTES:
+        raise FetchError("calendar is too large")
+    try:
+        text = body.decode(charset)
+    except (LookupError, UnicodeDecodeError):
+        text = body.decode("utf-8", errors="replace")
+    text = text.lstrip("﻿")
+    head = text[:2000]
+    if "BEGIN:VCALENDAR" not in head:
+        start = head.lstrip()[:20].lower()
+        if ctype in ("text/html", "application/xhtml+xml") or start.startswith(("<!doctype html", "<html", "<?xml", "<")):
+            raise FetchError(WEB_PAGE)
+        raise FetchError("not an iCal calendar (check the link)")
+    return text
+
+
+def fetch(url, force=False):
+    """Cached ICS text and an error string (or "")."""
+    path = cache_path(url)
+    fresh = os.path.exists(path) and time.time() - os.path.getmtime(path) < REFRESH_S
+    if fresh and not force:
+        return open(path, encoding="utf-8", errors="replace").read(), ""
+    try:
+        text = download(url)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return text, ""
+    except FetchError as e:
+        err = clean(e, 120)
+    except urllib.error.HTTPError as e:
+        err = http_message(e.code)
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            err = "The calendar server didn't answer in time"
+        elif isinstance(reason, ssl.SSLCertVerificationError):
+            err = "The calendar server's certificate isn't valid"
+        else:
+            err = clean("Can't reach the calendar server (" + str(getattr(reason, "strerror", None) or reason) + ")", 120)
+    except (TimeoutError, socket.timeout):
+        err = "The calendar server didn't answer in time"
+    except Exception as e:
+        err = clean(e, 120)
+    # Keep showing the last good copy for a while, never for ever.
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < STALE_S:
+        return open(path, encoding="utf-8", errors="replace").read(), err
+    return "", err
+
+
+# ---------------------------------------------------------------- parsing
+
+def unfold(text):
+    lines = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw[:1] in (" ", "\t") and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+    return lines
+
+
+def _split_unquoted(s, sep, maxsplit=-1):
+    """Split on `sep` outside double quotes."""
+    out, buf, quoted = [], [], False
+    for ch in s:
+        if ch == '"':
+            quoted = not quoted
+        if ch == sep and not quoted and maxsplit != 0:
+            out.append("".join(buf))
+            buf = []
+            maxsplit -= 1
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return out
+
+
+@functools.lru_cache(maxsize=4096)
+def _head(head):
+    """NAME and parameters of "NAME;K=V;K2=\"V2\"" (shared, read-only)."""
+    parts = _split_unquoted(head, ";") if '"' in head else head.split(";")
+    params = {}
+    for p in parts[1:]:
+        k, _, v = p.partition("=")
+        params[k.strip().upper()] = v.strip().strip('"')
+    return parts[0].strip().upper(), params
+
+
+def parse_line(line):
+    colon = line.find(":")
+    quote = line.find('"')
+    if quote != -1 and (colon == -1 or quote < colon):
+        # A quoted parameter (TZID="(UTC+01:00) Amsterdam, …") may hold ':' and ';'.
+        head, *rest = _split_unquoted(line, ":", 1)
+        value = rest[0] if rest else ""
+    elif colon == -1:
+        head, value = line, ""
+    else:
+        head, value = line[:colon], line[colon + 1:]
+    name, params = _head(head)
+    return name, params, value
+
+
+def unescape(v):
+    return v.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+
+
+def _offset_minutes(value):
+    m = re.match(r"\s*([+-])(\d\d)(\d\d)", value)
+    if not m:
+        return None
+    return (1 if m.group(1) == "+" else -1) * (int(m.group(2)) * 60 + int(m.group(3)))
+
+
+DT_RE = re.compile(r"(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)?)?(Z)?")
+
+
+def _wall(value):
+    """Naive datetime of an ICS DATE or DATE-TIME, and whether it was UTC."""
+    value = value.strip()
+    if len(value) in (15, 16) and value[8] == "T" and value[:8].isdigit() and value[9:15].isdigit():
+        return (dt.datetime(int(value[:4]), int(value[4:6]), int(value[6:8]),
+                            int(value[9:11]), int(value[11:13]), int(value[13:15])), value[15:] == "Z")
+    m = DT_RE.fullmatch(value)
+    if not m:
+        raise ValueError("bad date " + value[:20])
+    y, mo, d, h, mi, s, z = m.groups()
+    return dt.datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0), int(s or 0)), bool(z)
+
+
+def parse(text):
+    """VEVENTs as dicts of NAME -> list of (params, value); VTIMEZONEs as tzinfos."""
+    events, zones = [], {}
+    cur, stack = None, []
+    tzid, observances, obs = None, [], None
+    for line in unfold(text):
+        if not line:
+            continue
+        name, params, value = parse_line(line)
+        if cur is not None and name != "BEGIN" and name != "END" and stack[-1] == "VEVENT":
+            cur.setdefault(name, []).append((params, value))
+            continue
+        if name == "BEGIN":
+            v = value.strip().upper()
+            stack.append(v)
+            if v == "VEVENT":
+                cur = {}
+            elif v == "VTIMEZONE":
+                tzid, observances = None, []
+            elif v in ("STANDARD", "DAYLIGHT") and len(stack) > 1 and stack[-2] == "VTIMEZONE":
+                obs = {"kind": v, "to": None, "from": None, "start": None, "rule": None, "rdates": []}
+            continue
+        if name == "END":
+            v = value.strip().upper()
+            if stack:
+                stack.pop()
+            if v == "VEVENT" and cur is not None:
+                events.append(cur)
+                cur = None
+            elif v in ("STANDARD", "DAYLIGHT") and obs is not None:
+                if obs["to"] is not None:
+                    observances.append(obs)
+                obs = None
+            elif v == "VTIMEZONE":
+                if tzid and observances:
+                    zones[tzid] = VTimezone(tzid, observances)
+                tzid, observances = None, []
+            continue
+        top = stack[-1] if stack else ""
+        if cur is not None and top == "VEVENT":
+            cur.setdefault(name, []).append((params, value))
+        elif top == "VTIMEZONE" and name == "TZID":
+            tzid = value.strip()
+        elif obs is not None and top in ("STANDARD", "DAYLIGHT"):
+            try:
+                if name == "TZOFFSETTO":
+                    obs["to"] = _offset_minutes(value)
+                elif name == "TZOFFSETFROM":
+                    obs["from"] = _offset_minutes(value)
+                elif name == "DTSTART":
+                    obs["start"] = _wall(value)[0]
+                elif name == "RRULE":
+                    obs["rule"] = value
+                elif name == "RDATE":
+                    obs["rdates"] += [_wall(x)[0] for x in value.split(",") if x.strip()]
+            except ValueError:
+                pass
+    return events, zones
+
+
+# ---------------------------------------------------------------- time zones
+
+class VTimezone(dt.tzinfo):
+    """A zone defined only inside the feed (Outlook's "Customized Time Zone"):
+    STANDARD and DAYLIGHT observances, each starting on its RRULE's day."""
+
+    def __init__(self, name, observances):
+        self.name = name
+        self.obs = []
+        for o in observances:
+            start = o["start"] or dt.datetime(1601, 1, 1)
+            rule = None
+            if o["rule"]:
+                try:
+                    rule = Rule(o["rule"], start)
+                except (ValueError, KeyError):
+                    rule = None
+            self.obs.append((start, o["to"], rule, o["rdates"]))
+        std = [o["to"] for o in observances if o["kind"] == "STANDARD"]
+        self.std = std[0] if std else observances[0]["to"]
+        self._years = {}
+
+    def _onsets(self, year):
+        got = self._years.get(year)
+        if got is not None:
+            return got
+        out = []
+        for start, off, rule, rdates in self.obs:
+            if start.year <= year:
+                out.append((start, off))
+            out += [(d, off) for d in rdates if d.year <= year]
+            if rule is None or rule.freq != "YEARLY":
+                continue
+            years = {y for y in (year - 1, year) if y >= start.year}
+            if rule.until is not None and rule.until.year < year - 1:
+                years = {rule.until.year}
+            for y in years:
+                for day in rule.period_dates(y):
+                    d = dt.datetime.combine(day, start.time())
+                    if d >= start and (rule.until is None or d <= rule.until):
+                        out.append((d, off))
+        out.sort(key=lambda x: x[0])
+        self._years[year] = out
+        return out
+
+    def _minutes(self, wall):
+        cur = None
+        for onset, off in self._onsets(wall.year):
+            if onset > wall:
+                break
+            cur = off
+        return self.std if cur is None else cur
+
+    def utcoffset(self, d):
+        if d is None:
+            return dt.timedelta(minutes=self.std)
+        return dt.timedelta(minutes=self._minutes(d.replace(tzinfo=None)))
+
+    def dst(self, d):
+        if d is None:
+            return dt.timedelta(0)
+        return dt.timedelta(minutes=self._minutes(d.replace(tzinfo=None)) - self.std)
+
+    def tzname(self, d):
+        return self.name
+
+
+def _zoneinfo(key):
+    try:
+        return ZoneInfo(key)
+    except Exception:
+        return None
+
+
+def label_offset(tzid):
+    m = re.match(r"\(UTC(?:([+-])(\d\d?):(\d\d))?\)", tzid)
+    if not m:
+        return None
+    if not m.group(1):
+        return dt.timezone.utc
+    mins = int(m.group(2)) * 60 + int(m.group(3))
+    return dt.timezone(dt.timedelta(minutes=mins if m.group(1) == "+" else -mins))
+
+
+@functools.lru_cache(maxsize=512)
+def static_zone(tzid):
+    """The zone a TZID names on its own (IANA, Windows, Outlook label), or None."""
+    win = WINDOWS_ZONES.get(tzid)
+    if win:
+        return _zoneinfo(win)
+    m = re.match(r"\(UTC[^)]*\)\s*(.*)", tzid)
+    if m:
+        place = m.group(1).split(",")[0].strip().lower()
+        for key, zone in LABEL_ZONES:
+            if place.startswith(key):
+                return _zoneinfo(zone)
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_+.\-/]+", tzid):
+        z = _zoneinfo(tzid)
+        if z:
+            return z
+        # "/mozilla.org/20070129_1/Europe/London" and friends
+        parts = [p for p in tzid.split("/") if p]
+        for k in (3, 2, 1):
+            if len(parts) > k:
+                z = _zoneinfo("/".join(parts[-k:]))
+                if z:
+                    return z
+    return None
+
+
+def zone_for(tzid, zones, local):
+    if not tzid:
+        return local
+    tzid = tzid.strip()
+    return static_zone(tzid) or zones.get(tzid) or label_offset(tzid) or local
+
+
+def parse_dt(params, value, zones, local, date_only=False):
+    """(aware datetime, all_day). date_only: an all-day event written with a time."""
+    value = value.strip()
+    wall, utc = _wall(value)
+    if params.get("VALUE") == "DATE" or len(value) == 8 or date_only:
+        return dt.datetime(wall.year, wall.month, wall.day, tzinfo=local), True
+    if utc:
+        return wall.replace(tzinfo=dt.timezone.utc), False
+    return wall.replace(tzinfo=zone_for(params.get("TZID"), zones, local)), False
+
+
+def parse_duration(v):
+    m = re.fullmatch(r"([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", v.strip())
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    w, d, h, mi, s = (int(x or 0) for x in m.groups()[1:])
+    return sign * dt.timedelta(weeks=w, days=d, hours=h, minutes=mi, seconds=s)
+
+
+# ---------------------------------------------------------------- recurrence (RFC 5545)
+
+def add_months(d, n):
+    y, m = divmod(d.month - 1 + n, 12)
+    return y + d.year, m + 1
+
+
+def nth_weekday(year, month, weekday, n):
+    last = _calendar.monthrange(year, month)[1]
+    first = (weekday - dt.date(year, month, 1).weekday()) % 7 + 1
+    days = list(range(first, last + 1, 7))
+    try:
+        return days[n - 1] if n > 0 else days[n]
+    except IndexError:
+        return None
+
+
+def _ints(s, lo, hi):
+    out = []
+    for x in (s or "").split(","):
+        x = x.strip()
+        if re.fullmatch(r"[+-]?\d+", x) and lo <= abs(int(x)) <= hi:
+            out.append(int(x))
+    return out
+
+
+class Rule:
+    """An RRULE, ready to list the dates of each period (day, week, month, year)."""
+
+    def __init__(self, text, start):
+        r = {}
+        for part in text.split(";"):
+            k, _, v = part.partition("=")
+            r[k.strip().upper()] = v.strip()
+        self.freq = r.get("FREQ", "").upper()
+        if self.freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+            raise ValueError("unsupported FREQ")
+        self.interval = max(1, int(r["INTERVAL"])) if r.get("INTERVAL", "").isdigit() else 1
+        self.count = int(r["COUNT"]) if r.get("COUNT", "").isdigit() else None
+        self.until_raw = r.get("UNTIL", "")
+        self.until = None   # naive, for VTIMEZONE use
+        if self.until_raw:
+            try:
+                self.until = _wall(self.until_raw)[0]
+            except ValueError:
+                self.until_raw = ""
+        self.byday = []
+        for b in (r.get("BYDAY") or "").upper().split(","):
+            m = re.fullmatch(r"\s*([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)\s*", b)
+            if m:
+                self.byday.append((int(m.group(1) or 0), DAYS.index(m.group(2))))
+        self.weekdays = {wd for _, wd in self.byday}
+        self.bymonthday = _ints(r.get("BYMONTHDAY"), 1, 31)
+        self.bymonth = sorted(set(m for m in _ints(r.get("BYMONTH"), 1, 12) if m > 0))
+        self.byyearday = _ints(r.get("BYYEARDAY"), 1, 366)
+        self.bysetpos = _ints(r.get("BYSETPOS"), 1, 366)
+        wkst = r.get("WKST", "MO").upper()
+        self.wkst = DAYS.index(wkst) if wkst in DAYS else 0
+        self.start = start
+        self.week0 = start.date() - dt.timedelta(days=(start.weekday() - self.wkst) % 7)
+
+    # -- the dates of one period, sorted, BYSETPOS applied
+    def _month_days(self, y, m, ordinals=True):
+        last = _calendar.monthrange(y, m)[1]
+        days = None
+        if self.bymonthday:
+            days = {d if d > 0 else last + 1 + d for d in self.bymonthday}
+            days = {d for d in days if 1 <= d <= last}
+        if self.byday:
+            first = dt.date(y, m, 1).weekday()
+            picked = set()
+            for n, wd in self.byday:
+                all_ = range((wd - first) % 7 + 1, last + 1, 7)
+                if n == 0 or not ordinals:
+                    picked.update(all_)
+                elif -len(all_) <= n <= len(all_) and n != 0:
+                    picked.add(all_[n - 1] if n > 0 else all_[n])
+            days = picked if days is None else days & picked
+        if days is None:
+            days = {self.start.day} if self.start.day <= last else set()
+        return [dt.date(y, m, d) for d in sorted(days)]
+
+    def _year_days(self, y):
+        if self.bymonth:
+            return [d for m in self.bymonth for d in self._month_days(y, m)]
+        if self.byyearday:
+            n = 366 if _calendar.isleap(y) else 365
+            jan1 = dt.date(y, 1, 1)
+            days = {jan1 + dt.timedelta(days=(d - 1 if d > 0 else n + d)) for d in self.byyearday}
+            out = sorted(d for d in days if d.year == y)
+            if self.byday:
+                out = [d for d in out if d.weekday() in self.weekdays]
+            return out
+        if self.byday:
+            # Ordinals count in the year ("20MO" = the 20th Monday).
+            jan1 = dt.date(y, 1, 1)
+            n_days = 366 if _calendar.isleap(y) else 365
+            picked = set()
+            for n, wd in self.byday:
+                first = jan1 + dt.timedelta(days=(wd - jan1.weekday()) % 7)
+                all_ = [first + dt.timedelta(weeks=k) for k in range((n_days - (first - jan1).days + 6) // 7)]
+                if n == 0:
+                    picked.update(all_)
+                elif -len(all_) <= n <= len(all_):
+                    picked.add(all_[n - 1] if n > 0 else all_[n])
+            if self.bymonthday:
+                picked = {d for d in picked if d.day in self._resolved_monthdays(d)}
+            return sorted(picked)
+        if self.bymonthday:
+            return [d for m in range(1, 13) for d in self._month_days(y, m)]
+        try:
+            return [dt.date(y, self.start.month, self.start.day)]
+        except ValueError:
+            return []   # 29 February
+
+    def _resolved_monthdays(self, d):
+        last = _calendar.monthrange(d.year, d.month)[1]
+        return {x if x > 0 else last + 1 + x for x in self.bymonthday}
+
+    def period(self, k):
+        """(first day of period k, its dates)."""
+        if self.freq == "DAILY":
+            day = self.start.date() + dt.timedelta(days=k * self.interval)
+            ok = ((not self.bymonth or day.month in self.bymonth)
+                  and (not self.bymonthday or day.day in self._resolved_monthdays(day))
+                  and (not self.weekdays or day.weekday() in self.weekdays))
+            dates = [day] if ok else []
+            anchor = day
+        elif self.freq == "WEEKLY":
+            anchor = self.week0 + dt.timedelta(weeks=k * self.interval)
+            wds = self.weekdays or {self.start.weekday()}
+            dates = sorted(anchor + dt.timedelta(days=(wd - self.wkst) % 7) for wd in wds)
+            if self.bymonth:
+                dates = [d for d in dates if d.month in self.bymonth]
+        elif self.freq == "MONTHLY":
+            y, m = add_months(self.start, k * self.interval)
+            anchor = dt.date(y, m, 1)
+            dates = [] if self.bymonth and m not in self.bymonth else self._month_days(y, m)
+        else:
+            y = self.start.year + k * self.interval
+            anchor = dt.date(y, 1, 1)
+            dates = self._year_days(y)
+        return anchor, self._setpos(dates)
+
+    def period_dates(self, year):
+        """Dates of the YEARLY period for `year` (VTIMEZONE onsets)."""
+        return self._setpos(self._year_days(year))
+
+    def _setpos(self, dates):
+        if not self.bysetpos or not dates:
+            return dates
+        out = set()
+        for p in self.bysetpos:
+            if -len(dates) <= p <= len(dates) and p != 0:
+                out.add(dates[p - 1] if p > 0 else dates[p])
+        return sorted(out)
+
+    def periods_to(self, day):
+        """How many whole periods lie between DTSTART's and `day`'s."""
+        s = self.start.date()
+        if self.freq == "DAILY":
+            n = (day - s).days
+        elif self.freq == "WEEKLY":
+            n = (day - self.week0).days // 7
+        elif self.freq == "MONTHLY":
+            n = (day.year - s.year) * 12 + day.month - s.month
+        else:
+            n = day.year - s.year
+        return max(0, n // self.interval)
+
+    def cycle(self):
+        """Periods after which the number of dates repeats exactly, or None."""
+        if self.bysetpos:
+            return None
+        if self.freq == "DAILY" and not (self.bymonth or self.bymonthday):
+            return 7 if self.weekdays else 1
+        if self.freq == "WEEKLY" and not self.bymonth:
+            return 1
+        if (self.freq == "MONTHLY" and not (self.bymonth or self.byday)
+                and all(1 <= d <= 28 for d in (self.bymonthday or [self.start.day]))):
+            return 1
+        return None
+
+
+def occurrences(start, rule, until_limit, max_count=3000, window_start=None):
+    """Start datetimes (wall time in start's zone) for an RRULE, from start on.
+    Occurrences before window_start still count for COUNT but aren't returned."""
+    try:
+        R = Rule(rule, start.replace(tzinfo=None))
+    except (ValueError, KeyError):
+        return []
+    tz = start.tzinfo
+    wall = start.replace(tzinfo=None)
+
+    def to_wall(d):
+        return d.astimezone(tz).replace(tzinfo=None) if d.tzinfo else d
+
+    end = to_wall(until_limit)
+    if R.until_raw:
+        u, utc = _wall(R.until_raw)
+        if len(R.until_raw) == 8:
+            u = u.replace(hour=23, minute=59, second=59)
+        elif utc:
+            u = to_wall(u.replace(tzinfo=dt.timezone.utc))
+        end = min(end, u)
+    keep_from = to_wall(window_start) if window_start is not None else None
+    t = wall.time()
+    end_day = end.date()
+    out, n, k = [], 0, 0
+    count = R.count
+
+    if keep_from is not None and keep_from > wall:
+        target = R.periods_to(keep_from.date())
+        if count is None:
+            # Nothing before the window matters: jump straight to it.
+            k = max(0, target - 1)
+        else:
+            # Count whole cycles arithmetically instead of walking them.
+            c = R.cycle()
+            if c and target > c + 2:
+                first_anchor, first = R.period(0)
+                n0 = sum(1 for d in first if dt.datetime.combine(d, t) >= wall)
+                per = sum(len(R.period(j)[1]) for j in range(1, c + 1))
+                if per == 0:
+                    return []
+                cycles = (target - 2) // c
+                cycles = min(cycles, max(0, (count - n0 - 1) // per))
+                if cycles > 0:
+                    n, k = n0 + cycles * per, 1 + cycles * c
+
+    steps = 0
+    while steps < 200_000:
+        steps += 1
+        anchor, dates = R.period(k)
+        if anchor > end_day:
+            break
+        k += 1
+        for day in dates:
+            d = dt.datetime.combine(day, t)
+            if d < wall:
+                continue
+            if d > end or (count is not None and n >= count):
+                return out
+            n += 1
+            if keep_from is None or d >= keep_from:
+                out.append(d.replace(tzinfo=tz))
+                if len(out) >= max_count:
+                    return out
+    return out
+
+
+# ---------------------------------------------------------------- building
+
+def first(ev, name):
+    return (ev.get(name) or [({}, "")])[0][1]
+
+
+def flagged_all_day(ev):
+    return any(first(ev, f).strip().upper() == "TRUE" for f in ALLDAY_FLAGS)
+
+
+def ev_times(ev, zones, local):
+    """(start, all_day, duration) of a VEVENT."""
+    flag = flagged_all_day(ev)
+    p, v = ev["DTSTART"][0]
+    start, all_day = parse_dt(p, v, zones, local, flag)
+    if "DTEND" in ev:
+        ep, evv = ev["DTEND"][0]
+        end, _ = parse_dt(ep, evv, zones, local, all_day)
+        duration = end - start
+    elif "DURATION" in ev:
+        duration = parse_duration(ev["DURATION"][0][1]) or dt.timedelta(0)
+    else:
+        duration = dt.timedelta(days=1) if all_day else dt.timedelta(0)
+    if duration < dt.timedelta(0):
+        duration = dt.timedelta(0)
+    if all_day and duration < dt.timedelta(days=1):
+        duration = dt.timedelta(days=1)
+    return start, all_day, duration
+
+
+def find_link(ev):
+    blob = " ".join(unescape(v) for k in ("X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "URL",
+                                         "LOCATION", "DESCRIPTION", "X-ALT-DESC") for _, v in ev.get(k, []))
+    if not blob:
+        return ""
+    blob = html.unescape(blob)
+    blob = WRAPPED.sub(lambda m: " " + urllib.parse.unquote(m.group(1)) + " ", blob)
+    m = LINK.search(blob)
+    return m.group(0).rstrip(".,;:)!?")[:300] if m else ""
+
+
+def events_for(text, cal, window_start, window_end, local):
+    raw, zones = parse(text)
+    overrides = {}   # uid -> [override VEVENT]
+    masters = []
+    for ev in raw:
+        if "RECURRENCE-ID" in ev:
+            overrides.setdefault(first(ev, "UID"), []).append(ev)
+        else:
+            masters.append(ev)
+
+    out = []
+    texts = {}   # id(VEVENT) -> (title, location, link), once per series
+    # Cheap date-string bounds, to skip far-away single events unparsed.
+    lo = (window_start - dt.timedelta(days=2)).strftime("%Y%m%d")
+    hi = (window_end + dt.timedelta(days=2)).strftime("%Y%m%d")
+
+    def add(ev, start, all_day, duration):
+        if first(ev, "STATUS").upper() == "CANCELLED":
+            return
+        end = start + duration
+        if end < window_start or start > window_end:
+            return
+        got = texts.get(id(ev))
+        if got is None:
+            got = texts[id(ev)] = (clean(unescape(first(ev, "SUMMARY")), 120) or "(No title)",
+                                   clean(unescape(first(ev, "LOCATION")), 120), find_link(ev))
+        out.append({
+            "title": got[0], "location": got[1],
+            "start": int(start.timestamp() * 1000), "end": int(end.timestamp() * 1000),
+            "allDay": all_day, "calendar": cal["name"], "color": cal["color"],
+            "link": got[2],
+        })
+
+    def add_override(o):
+        try:
+            os_, oall, odur = ev_times(o, zones, local)
+        except (ValueError, KeyError):
+            return
+        add(o, os_, oall, odur)
+
+    def slot_key(p, v, all_day):
+        """Identity of an occurrence: its date for all-day series, else its instant."""
+        if all_day and not v.strip().endswith("Z"):
+            return v.strip()[:8]
+        d, _ = parse_dt(p, v, zones, local)
+        return d.astimezone(local).strftime("%Y%m%d") if all_day else d.timestamp()
+
+    for ev in masters:
+        if "DTSTART" not in ev:
+            continue
+        if "RRULE" not in ev:
+            if ev["DTSTART"][0][1].strip()[:8] > hi:
+                continue
+            if "DTEND" in ev and ev["DTEND"][0][1].strip()[:8] < lo:
+                continue
+        try:
+            start, all_day, duration = ev_times(ev, zones, local)
+        except (ValueError, KeyError):
+            continue
+        uid = first(ev, "UID")
+        if "RRULE" not in ev:
+            add(ev, start, all_day, duration)
+            continue
+        mine = {}
+        for o in overrides.pop(uid, []):
+            try:
+                mine[slot_key(*o["RECURRENCE-ID"][0], all_day)] = o
+            except (ValueError, KeyError):
+                pass
+        exdates = set()
+        for p, v in ev.get("EXDATE", []):
+            for item in v.split(","):
+                try:
+                    exdates.add(slot_key(p, item, all_day))
+                except ValueError:
+                    pass
+        for occ in occurrences(start, ev["RRULE"][0][1], window_end, window_start=window_start - duration):
+            key = occ.strftime("%Y%m%d") if all_day else occ.timestamp()
+            if key in exdates:
+                continue
+            o = mine.pop(key, None)
+            if o is not None:
+                add_override(o)
+                continue
+            add(ev, occ, all_day, duration)
+        # Moved occurrences whose original slot fell outside the window.
+        for o in mine.values():
+            add_override(o)
+    # Overrides without a master in this feed.
+    for group in overrides.values():
+        for o in group:
+            add_override(o)
+    return out
+
+
+def fair_take(groups, budget):
+    """Up to `budget` items, shared evenly between groups, each group's first ones."""
+    alloc = [0] * len(groups)
+    active = [i for i, g in enumerate(groups) if g]
+    while budget > 0 and active:
+        share = max(1, budget // len(active))
+        nxt = []
+        for i in active:
+            give = min(share, len(groups[i]) - alloc[i], budget)
+            alloc[i] += give
+            budget -= give
+            if alloc[i] < len(groups[i]):
+                nxt.append(i)
+            if budget == 0:
+                break
+        active = nxt
+    return [g[:a] for g, a in zip(groups, alloc)]
+
+
+def cap_events(per_cal, now_ms, budget=MAX_EVENTS):
+    """Upcoming events first (soonest kept), then the most recent past ones;
+    each calendar gets a fair share when there are too many."""
+    upcoming = [sorted((e for e in evs if e["end"] >= now_ms), key=lambda e: e["start"]) for evs in per_cal]
+    past = [sorted((e for e in evs if e["end"] < now_ms), key=lambda e: -e["end"]) for evs in per_cal]
+    kept = [e for g in fair_take(upcoming, budget) for e in g]
+    kept += [e for g in fair_take(past, budget - len(kept)) for e in g]
+    kept.sort(key=lambda e: (e["start"], not e["allDay"]))
+    return kept
+
+
+def run(force=False):
+    local = dt.datetime.now().astimezone().tzinfo
+    now = dt.datetime.now(tz=local)
+    window_start = (now - dt.timedelta(days=PAST_DAYS)).replace(hour=0, minute=0, second=0, microsecond=0)
+    window_end = now + dt.timedelta(days=AHEAD_DAYS)
+    cals = load_config()
+    per_cal, status = [], []
+    for i, c in enumerate(cals):
+        cal = {"name": clean(c.get("name") or guess_name(c["url"]), 40),
+               "color": c.get("color") if re.fullmatch(r"#[0-9a-fA-F]{6}", str(c.get("color", ""))) else COLORS[i % len(COLORS)]}
+        text, err = fetch(c["url"], force)
+        found = 0
+        if text:
+            try:
+                evs = events_for(text, cal, window_start, window_end, local)
+                found = len(evs)
+                per_cal.append(evs)
+            except Exception as e:
+                err = err or clean(e, 120)
+        status.append({"name": cal["name"], "color": cal["color"], "events": found, "error": err})
+    mine = []
+    for e in load_events():
+        start, end = int(e["start"]), int(e.get("end") or e["start"] + 3600000)
+        if end < window_start.timestamp() * 1000 or start > window_end.timestamp() * 1000:
+            continue
+        mine.append({"title": clean(e.get("title"), 120) or "(No title)", "location": clean(e.get("location"), 120),
+                     "start": start, "end": end, "allDay": False, "calendar": LOCAL_NAME, "color": LOCAL_COLOR,
+                     "link": "", "local": e["id"]})
+    if mine:
+        per_cal.append(mine)
+        status.append({"name": LOCAL_NAME, "color": LOCAL_COLOR, "events": len(mine), "error": "", "local": True})
+    events = cap_events(per_cal, int(now.timestamp() * 1000))
+    print(json.dumps({"ok": True, "calendars": status, "events": events,
+                      "generated": int(time.time() * 1000)}, ensure_ascii=False))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] == "--force":
+        run(force=bool(args))
+        return
+    cmd = args[0]
+    cals = load_config()
+    if cmd == "add" and len(args) >= 2:
+        # "-" reads the link from stdin, so it never shows in the process list.
+        url = https_url(sys.stdin.readline() if args[1] == "-" else args[1])
+        if not re.fullmatch(r"https://[^\s\"'<>]{8,2000}", url):
+            sys.exit("island-calendar: that isn't an https:// calendar link")
+        key = same_url_key(url)
+        for c in cals:
+            if same_url_key(c["url"]) == key:
+                sys.exit(f"island-calendar: that calendar is already added (as {clean(c.get('name'), 40)})")
+        name = clean(args[2] if len(args) > 2 and args[2] else guess_name(url), 40)
+        names = {c.get("name") for c in cals}
+        base, k = name, 2
+        while name in names:
+            name, k = f"{base} {k}", k + 1
+        color = args[3] if len(args) > 3 and re.fullmatch(r"#[0-9a-fA-F]{6}", args[3]) else COLORS[len(cals) % len(COLORS)]
+        text, err = fetch(url, force=True)
+        if err or not text:
+            sys.exit("island-calendar: could not read that calendar: " + (err or "empty"))
+        cals.append({"name": name, "url": url, "color": color})
+        save_config(cals)
+        print(json.dumps({"ok": True, "name": name}))
+    elif cmd == "remove" and len(args) >= 2:
+        gone = [c for c in cals if c.get("name") == args[1]]
+        kept = [c for c in cals if c.get("name") != args[1]]
+        save_config(kept)
+        still = {same_url_key(c["url"]) for c in kept}
+        for c in gone:
+            if same_url_key(c["url"]) in still:
+                continue
+            try:
+                os.remove(cache_path(c["url"]))
+            except FileNotFoundError:
+                pass
+        print(json.dumps({"ok": True}))
+    elif cmd == "event-add" and len(args) >= 4:
+        # event-add <start-ms> <minutes> <title> [location]
+        try:
+            start = int(args[1])
+            minutes = int(args[2])
+        except ValueError:
+            sys.exit("island-calendar: bad time")
+        if not (0 < minutes <= 24 * 60):
+            sys.exit("island-calendar: a meeting lasts between 1 minute and a day")
+        title = clean(args[3], 120).strip()
+        if not title:
+            sys.exit("island-calendar: give the event a title")
+        evs = load_events()
+        if len(evs) >= 500:
+            sys.exit("island-calendar: too many of your own events; remove some first")
+        ev = {"id": "e" + str(int(time.time() * 1000)) + str(os.getpid()), "title": title,
+              "location": clean(args[4] if len(args) > 4 else "", 120), "start": start,
+              "end": start + minutes * 60000}
+        evs.append(ev)
+        save_events(evs)
+        print(json.dumps({"ok": True, "id": ev["id"]}))
+    elif cmd == "event-remove" and len(args) >= 2:
+        save_events([e for e in load_events() if e["id"] != args[1]])
+        print(json.dumps({"ok": True}))
+    elif cmd == "list":
+        print(json.dumps([{"name": c.get("name"), "color": c.get("color")} for c in cals]))
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

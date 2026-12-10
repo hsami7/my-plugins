@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "neger7lost.island",
+  "name": "Island",
+  "version": "1.0.0",
+  "author": "neger7lost",
+  "license": "MIT",
+  "description": "A dynamic island over the middle of the bar: your AI agents (Claude Code, Codex, Antigravity, OpenCode, T3 Code) light up, open and chime when they need you; your VPS health over SSH; music; the clock. It floats and never takes space from your windows.",
+  "kinds": ["panel", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Island.qml",
+    "barWidget": "BarSlot.qml"
+  },
+  "barWidget": {
+    "displayName": "Island slot",
+    "description": "Keeps the middle of the bar free for the island",
+    "category": "Layout",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  }
+}

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""What T3 Code's agents are doing, straight from T3's own state (read-only).
+
+    island-t3          one JSON line: {"ok", "env", "runs": [...]}
+
+T3 Code holds its "Agents are working" sleep inhibitor for a full minute after
+the last run ends, so it can't say when a run finished, or that it failed.
+T3's database can: every run has a status (running, completed, failed,
+interrupted, cancelled). The island reads it every couple of seconds while
+T3 is open. The database is opened read-only and nothing is ever written.
+
+Each run is the latest one of its thread, for threads that are running or
+ended in the last 15 minutes (so the island sees the transition):
+    thread, title, project, provider, status, requestedAt, completedAt (ms),
+    waiting (a question / approval is open), child (a delegated sub-thread)
+    and its parent thread
+"""
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+BASE = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
+DB = os.path.join(BASE, "userdata", "statev2.sqlite")
+RECENT_MS = 15 * 60 * 1000
+ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def ms(iso):
+    if not iso:
+        return 0
+    try:
+        return int(datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def clean(text, n):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(text or ""))[:n]
+
+
+def main():
+    try:
+        with open(os.path.join(BASE, "userdata", "environment-id")) as f:
+            env = f.read(80).strip()
+    except OSError:
+        env = ""
+    if not ID.match(env):
+        env = ""
+    if not os.path.exists(DB):
+        print(json.dumps({"ok": False, "error": "no T3 state"}))
+        return
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=0.4)
+        con.execute("PRAGMA query_only = 1")
+        rows = con.execute(
+            """
+            SELECT r.thread_id, r.provider, r.status, r.requested_at, r.completed_at,
+                   t.title, p.title, t.archived_at, t.deleted_at
+            FROM orchestration_v2_projection_runs r
+            JOIN (SELECT thread_id, MAX(ordinal) AS o FROM orchestration_v2_projection_runs GROUP BY thread_id) last
+              ON last.thread_id = r.thread_id AND last.o = r.ordinal
+            LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
+            WHERE r.status = 'running' OR r.completed_at >= ?
+            """,
+            (datetime.fromtimestamp((time.time() * 1000 - RECENT_MS) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),),
+        ).fetchall()
+        # A delegated sub-thread opens through its parent thread.
+        parent = dict(con.execute(
+            "SELECT child_thread_id, thread_id FROM orchestration_v2_projection_subagents "
+            "WHERE child_thread_id IS NOT NULL").fetchall())
+        waiting = {r[0] for r in con.execute(
+            "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests "
+            "WHERE status NOT IN ('resolved', 'cancelled', 'expired', 'rejected')")}
+        con.close()
+    except sqlite3.Error as e:
+        print(json.dumps({"ok": False, "error": clean(e, 120)}))
+        return
+
+    runs = []
+    for thread, provider, status, req, done, title, project, archived, deleted in rows[:60]:
+        if archived or deleted:
+            continue
+        child = not ID.match(str(thread))
+        runs.append({
+            "thread": clean(thread, 300), "child": child,
+            "title": clean(title, 120), "project": clean(project, 80),
+            "provider": clean(provider, 40), "status": clean(status, 20),
+            "requestedAt": ms(req), "completedAt": ms(done),
+            "waiting": thread in waiting,
+            "parent": clean(parent.get(thread, ""), 300) if child else "",
+        })
+    print(json.dumps({"ok": True, "env": env, "runs": runs}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # never a traceback on the island's stdout
+        print(json.dumps({"ok": False, "error": clean(e, 120)}))
+        sys.exit(0)
