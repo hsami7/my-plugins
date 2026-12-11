@@ -6,6 +6,19 @@ node "$here/tests/model.test.js"
 node "$here/tests/plugin.test.mjs"
 python3 -I "$here/tests/calendar_test.py"
 
+# ---- sign-in helper: bad input is refused, the file is private, secrets are never printed
+oh=$(mktemp -d)
+ob="$here/bin/island-oauth"
+[[ $(HOME=$oh python3 -I "$ob" status | jq -r '.accounts.google.connected') == false ]]
+if echo '{"client_id":"bad id"}' | HOME=$oh python3 -I "$ob" setup google 2>/dev/null; then exit 1; fi
+[[ ! -e $oh/.config/omarchy/neger7lost-island-oauth.json ]]
+echo '{"client_id":"abcdefgh1234.apps.googleusercontent.com","client_secret":"s3cret-test-value"}' | HOME=$oh python3 -I "$ob" setup google >/dev/null
+[[ $(HOME=$oh python3 -I "$ob" status | jq -r '.accounts.google.configured') == true ]]
+[[ $(stat -c %a "$oh/.config/omarchy/neger7lost-island-oauth.json") == 600 ]]
+if HOME=$oh python3 -I "$ob" status | grep -q 's3cret-test-value'; then exit 1; fi
+rm -rf "$oh"
+echo "ok - sign-in helper"
+
 export XDG_RUNTIME_DIR=$(mktemp -d)
 trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
 hook="$here/bin/island-hook"

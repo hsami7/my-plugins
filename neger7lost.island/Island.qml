@@ -148,13 +148,22 @@ Item {
     id: calendar
     pluginDir: root.pluginDir
     remindMinutes: Model.num(root.opt("remindMinutes", 5), 0, 120, 5)
-    onReminder: function(e) {
-      root.showPeek({ level: "event", name: e.title, color: e.color, icon: "", under: "",
-        titleKey: "", title: e.title, message: root.tr("cal.inMinutes").arg(Math.max(0, Math.round((e.start - Date.now()) / 60000)))
-          + (e.location ? "  ·  " + e.location : ""), project: "", key: "", host: "", link: e.link, page: "calendar" })
-      root.ring("done")
-      root.nudge()
-    }
+    onReminder: function(e) { root.calendarPeek(e, e.start - Date.now()) }
+  }
+
+  // Meeting reminder, styled like the prayer-soon banner: the calendar glyph in a
+  // ring that fills as the start nears, the start time on the right, the title
+  // bold, and "in N min · place" underneath.
+  function calendarPeek(e, msLeft) {
+    var mins = Math.max(0, Math.round(msLeft / 60000))
+    var span = Math.max(1, calendar.remindMinutes)
+    root.showPeek({ level: "event", name: e.title, color: e.color || root.accent, glyph: "\u{F00ED}",
+      ring: Math.max(0, Math.min(1, 1 - mins / span)), side: Qt.formatTime(new Date(e.start), "HH:mm"),
+      icon: "", under: "", titleKey: "", title: e.title,
+      message: root.tr("cal.inMinutes").arg(mins) + (e.location ? "  ·  " + e.location : ""),
+      project: "", key: "", host: "", link: e.link, page: "calendar" })
+    root.ring("done")
+    root.nudge()
   }
 
   // Mic / camera / screen / location in use: a dot on the island (like
@@ -685,6 +694,10 @@ Item {
         var np = today.nextPrayer || { name: "Asr", time: "15:42", at: Date.now() + 12 * 60000 }
         if (kind === "prayer") today.prayerTime(np)
         else today.prayerSoon(Object.assign({}, np, { at: Date.now() + 12 * 60000 }))
+        return "ok"
+      }
+      if (kind === "event") {
+        root.calendarPeek({ title: "Design review", color: "#a78bfa", location: "Room 4", link: "", start: Date.now() + 5 * 60000 }, 5 * 60000)
         return "ok"
       }
       if (kind === "battery") { battery.pluggedChanged(true, 84); return "ok" }

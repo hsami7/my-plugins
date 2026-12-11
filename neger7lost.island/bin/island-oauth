@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Sign in to Google Calendar or Outlook so the island can add events there.
+
+    island-oauth status                          connected accounts (never tokens)
+    island-oauth setup <google|outlook> [client-id]   client settings as JSON on stdin (or the ID as an argument):
+                                                 {"client_id": "...", "client_secret": "" , "tenant": "common"}
+    island-oauth login <google|outlook>          opens your browser; approve once
+    island-oauth secret google                   the Google client secret, one line on stdin
+    island-oauth logout <google|outlook>         forget the sign-in
+    island-oauth create <google|outlook> <start-ms> <minutes> <title> [location]
+
+OAuth 2.0 authorization code flow with PKCE, over a loopback redirect to this
+computer only (127.0.0.1 / localhost). Your password never reaches the island:
+you sign in on Google's or Microsoft's own page. Tokens are kept in
+~/.config/omarchy/neger7lost-island-oauth.json (mode 600) and are only sent to
+that provider's own HTTPS endpoints.
+
+Pure standard library, like island-calendar.
+"""
+import base64
+import datetime as dt
+import hashlib
+import html
+import http.server
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config", "omarchy", "neger7lost-island-oauth.json")
+SIGN_IN_WAIT = 180          # seconds to wait for you to approve in the browser
+HTTP_TIMEOUT = 20
+
+PROVIDERS = {
+    "google": {
+        "label": "Google",
+        "auth": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token": "https://oauth2.googleapis.com/token",
+        "scope": "openid email https://www.googleapis.com/auth/calendar.events",
+        "host": "127.0.0.1",
+        "extra": {"access_type": "offline", "prompt": "consent"},
+        "events": "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        "me": "https://openidconnect.googleapis.com/v1/userinfo",
+    },
+    "outlook": {
+        "label": "Outlook",
+        "auth": "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
+        "token": "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+        "scope": "offline_access User.Read Calendars.ReadWrite",
+        "host": "localhost",
+        "extra": {},
+        "events": "https://graph.microsoft.com/v1.0/me/events",
+        "me": "https://graph.microsoft.com/v1.0/me",
+    },
+}
+
+CLIENT_ID = re.compile(r"[A-Za-z0-9._~-]{8,200}")
+
+
+def fail(msg):
+    sys.exit("island-oauth: " + msg)
+
+
+def provider(name):
+    if name not in PROVIDERS:
+        fail("unknown account; use google or outlook")
+    return PROVIDERS[name]
+
+
+# ---------------------------------------------------------------- storage
+
+def load():
+    try:
+        with open(CONFIG) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(data):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, CONFIG)
+    os.chmod(CONFIG, 0o600)
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+# ---------------------------------------------------------------- HTTP
+
+def post_form(url, fields):
+    body = urllib.parse.urlencode(fields).encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    return request_json(req)
+
+
+def request_json(req):
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            raw = r.read()
+            return json.loads(raw.decode() or "{}")
+    except urllib.error.HTTPError as e:
+        # Keep the provider's short reason; never echo tokens back.
+        try:
+            detail = json.loads(e.read().decode() or "{}")
+        except ValueError:
+            detail = {}
+        err = detail.get("error")
+        reason = detail.get("error_description") or (err.get("message") if isinstance(err, dict) else err)
+        fail(f"the provider said {e.code}" + (f": {str(reason)[:160]}" if reason else ""))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        fail("could not reach the provider (" + str(getattr(e, "reason", e))[:120] + ")")
+
+
+def bearer_json(url, token, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    return request_json(req)
+
+
+# ---------------------------------------------------------------- sign in
+
+def setup(name, client_arg=None):
+    provider(name)
+    if client_arg is not None:
+        # The client ID is not a secret, so it may come as an argument (the island passes it).
+        given = {"client_id": client_arg}
+    else:
+        try:
+            given = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            fail("send the client settings as JSON on stdin")
+    client_id = str(given.get("client_id", "")).strip()
+    if not CLIENT_ID.fullmatch(client_id):
+        fail("that client ID doesn't look right")
+    secret = str(given.get("client_secret", "") or "").strip()[:200]
+    tenant = str(given.get("tenant", "") or "common").strip()
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,80}", tenant):
+        fail("bad tenant")
+    data = load()
+    entry = data.get(name) if isinstance(data.get(name), dict) else {}
+    entry.update({"client_id": client_id, "client_secret": secret, "tenant": tenant})
+    data[name] = entry
+    save(data)
+    print(json.dumps({"ok": True, "account": name}))
+
+
+def auth_url(name, cfg, redirect, state, challenge):
+    p = provider(name)
+    base = p["auth"].format(tenant=cfg.get("tenant") or "common")
+    params = {"client_id": cfg["client_id"], "redirect_uri": redirect, "response_type": "code",
+              "scope": p["scope"], "state": state, "code_challenge": challenge,
+              "code_challenge_method": "S256", **p["extra"]}
+    return base + "?" + urllib.parse.urlencode(params)
+
+
+PAGE = """<!doctype html><meta charset="utf-8"><title>Island</title>
+<body style="font-family:sans-serif;background:#111;color:#eee;padding:3em">
+<h2>{}</h2><p>You can close this tab and go back to the island.</p></body>"""
+
+
+def wait_for_callback(host, state):
+    """Serve one loopback request; return its query parameters once they arrive."""
+    got = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parts = urllib.parse.urlsplit(self.path)
+            if parts.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            got.update(dict(urllib.parse.parse_qsl(parts.query)))
+            ok = got.get("state") == state and "code" in got
+            text = "Signed in." if ok else "Sign-in was not completed."
+            body = PAGE.format(text).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 1
+    port = server.server_address[1]
+    return server, port, got
+
+
+def login(name):
+    p = provider(name)
+    cfg = load().get(name) or {}
+    if not cfg.get("client_id"):
+        fail(f"set up the {p['label']} client first (island-oauth setup {name})")
+    if name == "google" and not cfg.get("client_secret"):
+        # Google's Desktop clients also need the secret for the token step; without it the
+        # browser would say "Signed in" and nothing would be kept.
+        fail("Google also needs the client secret: run island-oauth setup google with it (see the README)")
+    verifier = b64url(secrets.token_bytes(48))
+    challenge = b64url(hashlib.sha256(verifier.encode("ascii")).digest())
+    state = secrets.token_urlsafe(24)
+
+    server, port, got = wait_for_callback(p["host"], state)
+    redirect = f"http://{p['host']}:{port}/callback"
+    url = auth_url(name, cfg, redirect, state, challenge)
+    try:
+        subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        fail("could not open the browser")
+
+    deadline = time.time() + SIGN_IN_WAIT
+    while time.time() < deadline and "code" not in got and "error" not in got:
+        server.handle_request()
+    server.server_close()
+    if "error" in got:
+        fail("sign-in was cancelled" if got.get("error") == "access_denied" else "sign-in failed")
+    if "code" not in got:
+        fail("sign-in timed out; try again")
+    if got.get("state") != state:
+        fail("sign-in did not match this request; try again")
+
+    fields = {"client_id": cfg["client_id"], "code": got["code"], "code_verifier": verifier,
+              "redirect_uri": redirect, "grant_type": "authorization_code"}
+    if cfg.get("client_secret"):
+        fields["client_secret"] = cfg["client_secret"]
+    tokens = post_form(p["token"].format(tenant=cfg.get("tenant") or "common"), fields)
+    refresh = tokens.get("refresh_token")
+    if not refresh:
+        fail("the provider gave no refresh token; sign in again and approve access")
+
+    access = tokens.get("access_token", "")
+    me = bearer_json(p["me"], access) if access else {}
+    email = str(me.get("email") or me.get("mail") or me.get("userPrincipalName") or "")[:120]
+
+    data = load()
+    entry = data.get(name) if isinstance(data.get(name), dict) else {}
+    entry.update({"refresh_token": refresh, "email": email})
+    data[name] = entry
+    save(data)
+    print(json.dumps({"ok": True, "account": name, "email": email}))
+
+
+def secret(name):
+    """Store an OAuth client secret read from stdin (one line), never from a command line."""
+    if name != "google":
+        fail("only Google's client needs a secret here")
+    value = sys.stdin.readline().strip()
+    if not (8 <= len(value) <= 200) or re.search(r"\s", value):
+        fail("that doesn't look like a client secret")
+    data = load()
+    entry = data.get(name) if isinstance(data.get(name), dict) else {}
+    if not entry.get("client_id"):
+        fail("set up the Google client ID first")
+    entry["client_secret"] = value
+    data[name] = entry
+    save(data)
+    print(json.dumps({"ok": True, "account": name}))
+
+
+def logout(name):
+    provider(name)
+    data = load()
+    entry = data.get(name)
+    if isinstance(entry, dict):
+        for key in ("refresh_token", "email"):
+            entry.pop(key, None)
+        data[name] = entry
+        save(data)
+    print(json.dumps({"ok": True}))
+
+
+def access_token(name):
+    p = provider(name)
+    cfg = load().get(name) or {}
+    if not cfg.get("refresh_token"):
+        fail(f"not signed in to {p['label']}; sign in from the island first")
+    fields = {"client_id": cfg["client_id"], "refresh_token": cfg["refresh_token"], "grant_type": "refresh_token"}
+    if cfg.get("client_secret"):
+        fields["client_secret"] = cfg["client_secret"]
+    tokens = post_form(p["token"].format(tenant=cfg.get("tenant") or "common"), fields)
+    if tokens.get("refresh_token") and tokens["refresh_token"] != cfg["refresh_token"]:
+        data = load()
+        data[name]["refresh_token"] = tokens["refresh_token"]   # providers may rotate it
+        save(data)
+    token = tokens.get("access_token")
+    if not token:
+        fail(f"{p['label']} did not give access; sign in again")
+    return token
+
+
+# ---------------------------------------------------------------- events
+
+def iso_utc(ms):
+    return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def create_body(name, start_ms, minutes, title, location):
+    end_ms = start_ms + minutes * 60000
+    if name == "google":
+        return {"summary": title, "location": location,
+                "start": {"dateTime": iso_utc(start_ms) + "Z"}, "end": {"dateTime": iso_utc(end_ms) + "Z"}}
+    return {"subject": title, "location": {"displayName": location},
+            "start": {"dateTime": iso_utc(start_ms), "timeZone": "UTC"},
+            "end": {"dateTime": iso_utc(end_ms), "timeZone": "UTC"}}
+
+
+def create(name, start_ms, minutes, title, location, dry_run=False):
+    p = provider(name)
+    if not (0 < minutes <= 24 * 60):
+        fail("a meeting lasts between 1 minute and a day")
+    body = create_body(name, start_ms, minutes, title, location)
+    if dry_run:
+        print(json.dumps({"ok": True, "dry_run": True, "url": p["events"], "body": body}))
+        return
+    token = access_token(name)
+    made = bearer_json(p["events"], token, body)
+    print(json.dumps({"ok": True, "account": name, "id": str(made.get("id", ""))[:200]}))
+
+
+STRIP_TAGS = re.compile(r"<[^>]*>")
+
+
+def plain(text, n=4000):
+    text = re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|tr)>", "\n", str(text or ""))
+    text = html.unescape(STRIP_TAGS.sub("", text)).replace("\r", "")
+    lines = [line.strip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()[:n]
+
+
+def parse_when(value, zone_utc=False):
+    """A provider time ('2026-12-11T08:30:00Z' or without an offset) as epoch milliseconds."""
+    text = str(value or "")
+    if len(text) == 10:          # all-day: a calendar date, in this computer's time zone
+        return int(dt.datetime.strptime(text, "%Y-%m-%d").astimezone().timestamp() * 1000), True
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text.replace("Z", "+00:00"))   # Graph sends 7 fraction digits
+    when = dt.datetime.fromisoformat(text)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return int(when.timestamp() * 1000), False
+
+
+def events(name, start_ms, end_ms):
+    """Events in a window from the signed-in account, in the island's shape. Read-only."""
+    p = provider(name)
+    token = access_token(name)
+    a, b = iso_utc(start_ms) + "Z", iso_utc(end_ms) + "Z"
+    out = []
+    if name == "google":
+        query = urllib.parse.urlencode({"timeMin": a, "timeMax": b, "singleEvents": "true",
+                                        "orderBy": "startTime", "maxResults": "250"})
+        data = bearer_json(p["events"] + "?" + query, token)
+        for item in data.get("items", []):
+            if item.get("status") == "cancelled":
+                continue
+            s_ms, all_day = parse_when((item.get("start") or {}).get("dateTime") or (item.get("start") or {}).get("date"))
+            e_ms, _ = parse_when((item.get("end") or {}).get("dateTime") or (item.get("end") or {}).get("date"))
+            link = str(item.get("hangoutLink") or "")
+            for ep in ((item.get("conferenceData") or {}).get("entryPoints") or []):
+                if ep.get("entryPointType") == "video" and ep.get("uri"):
+                    link = ep["uri"]
+            out.append({"title": str(item.get("summary") or "(No title)")[:120], "location": str(item.get("location") or "")[:300],
+                        "start": s_ms, "end": max(e_ms, s_ms), "allDay": all_day,
+                        "link": link[:300], "description": plain(item.get("description"))})
+    else:
+        query = urllib.parse.urlencode({"startDateTime": a, "endDateTime": b, "$top": "250"})
+        req = urllib.request.Request(p["events"].replace("/me/events", "/me/calendarView") + "?" + query,
+                                     headers={"Authorization": "Bearer " + token, "Prefer": 'outlook.timezone="UTC"'})
+        data = request_json(req)
+        for item in data.get("value", []):
+            if item.get("isCancelled"):
+                continue
+            s_ms, _ = parse_when((item.get("start") or {}).get("dateTime"))
+            e_ms, _ = parse_when((item.get("end") or {}).get("dateTime"))
+            body = item.get("body") or {}
+            out.append({"title": str(item.get("subject") or "(No title)")[:120],
+                        "location": str((item.get("location") or {}).get("displayName") or "")[:300],
+                        "start": s_ms, "end": max(e_ms, s_ms), "allDay": bool(item.get("isAllDay")),
+                        "link": str((item.get("onlineMeeting") or {}).get("joinUrl") or "")[:300],
+                        "description": plain(body.get("content"))})
+    print(json.dumps({"ok": True, "account": name, "events": out}))
+
+
+def status():
+    data = load()
+    out = {}
+    for name, p in PROVIDERS.items():
+        cfg = data.get(name) if isinstance(data.get(name), dict) else {}
+        out[name] = {"label": p["label"], "configured": bool(cfg.get("client_id")),
+                     "secret": bool(cfg.get("client_secret")),
+                     "connected": bool(cfg.get("refresh_token")), "email": str(cfg.get("email") or "")[:120]}
+    print(json.dumps({"accounts": out}))
+
+
+def main(argv):
+    if not argv:
+        fail(__doc__.strip().splitlines()[0])
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "status":
+        status()
+    elif cmd == "setup" and len(rest) in (1, 2):
+        setup(rest[0], rest[1] if len(rest) == 2 else None)
+    elif cmd == "login" and len(rest) == 1:
+        login(rest[0])
+    elif cmd == "secret" and len(rest) == 1:
+        secret(rest[0])
+    elif cmd == "logout" and len(rest) == 1:
+        logout(rest[0])
+    elif cmd == "events" and len(rest) == 3:
+        try:
+            events(rest[0], int(rest[1]), int(rest[2]))
+        except ValueError:
+            fail("bad window")
+    elif cmd == "create" and len(rest) >= 4:
+        try:
+            start_ms, minutes = int(rest[1]), int(rest[2])
+        except ValueError:
+            fail("bad time")
+        title = re.sub(r"[\x00-\x1f\x7f]", " ", rest[3]).strip()[:120]
+        if not title:
+            fail("give the event a title")
+        location = re.sub(r"[\x00-\x1f\x7f]", " ", rest[4] if len(rest) > 4 else "").strip()[:300]
+        create(rest[0], start_ms, minutes, title, location, dry_run=os.environ.get("ISLAND_DRY_RUN") == "1")
+    else:
+        fail("unknown command; see the top of this file")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

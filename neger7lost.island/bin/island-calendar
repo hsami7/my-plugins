@@ -29,6 +29,8 @@ import os
 import re
 import socket
 import ssl
+import subprocess
+import sys
 import sys
 import time
 import urllib.error
@@ -119,6 +121,24 @@ WEB_PAGE = "This is a web page, not an iCal calendar — copy the ICS link"
 
 def clean(s, n=160):
     return CONTROL.sub(" ", str(s or "")).strip()[:n]
+
+
+DESC_MAX = 4000
+TAG = re.compile(r"<[^>]*>")
+BREAK_TAG = re.compile(r"(?i)<br\s*/?>|</(?:p|div|li|tr)>")
+CONTROL_KEEP_LINES = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def description_text(raw, n=DESC_MAX):
+    """The event's notes as readable plain text: line breaks kept, markup gone."""
+    text = unescape(raw or "")                    # ICS escapes first (\n, \, ...)
+    text = BREAK_TAG.sub("\n", text)             # Outlook/Google HTML bodies
+    text = TAG.sub("", text)
+    text = html.unescape(text)
+    text = CONTROL_KEEP_LINES.sub(" ", text).replace("\r", "")
+    lines = [line.strip() for line in text.split("\n")]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return text[:n]
 
 
 # ---------------------------------------------------------------- config
@@ -882,12 +902,13 @@ def events_for(text, cal, window_start, window_end, local):
         got = texts.get(id(ev))
         if got is None:
             got = texts[id(ev)] = (clean(unescape(first(ev, "SUMMARY")), 120) or "(No title)",
-                                   clean(unescape(first(ev, "LOCATION")), 120), find_link(ev))
+                                   clean(unescape(first(ev, "LOCATION")), 300), find_link(ev),
+                                   description_text(first(ev, "DESCRIPTION") or first(ev, "X-ALT-DESC")))
         out.append({
             "title": got[0], "location": got[1],
             "start": int(start.timestamp() * 1000), "end": int(end.timestamp() * 1000),
             "allDay": all_day, "calendar": cal["name"], "color": cal["color"],
-            "link": got[2],
+            "link": got[2], "description": got[3],
         })
 
     def add_override(o):
@@ -982,6 +1003,39 @@ def cap_events(per_cal, now_ms, budget=MAX_EVENTS):
     return kept
 
 
+# Signed-in accounts: their events come through bin/island-oauth (read-only), not iCal.
+OAUTH_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "island-oauth")
+OAUTH_ACCOUNTS = (("google", "Google", "#f97316"), ("outlook", "Outlook", "#38bdf8"))
+OAUTH_FILE = os.path.join(HOME, ".config", "omarchy", "neger7lost-island-oauth.json")
+
+
+def signed_in(key):
+    try:
+        with open(OAUTH_FILE) as f:
+            return bool(((json.load(f) or {}).get(key) or {}).get("refresh_token"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def account_events(key, label, color, window_start, window_end):
+    """(events, error) for one signed-in account; errors are short and never include tokens."""
+    try:
+        proc = subprocess.run([sys.executable, "-I", OAUTH_HELPER, "events", key,
+                               str(int(window_start.timestamp() * 1000)), str(int(window_end.timestamp() * 1000))],
+                              capture_output=True, text=True, timeout=45)
+        d = json.loads(proc.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return [], "could not read " + label
+    if proc.returncode != 0 or not d.get("ok"):
+        return [], clean((proc.stderr or "").replace("island-oauth: ", "").strip() or "could not read " + label, 120)
+    out = []
+    for e in d.get("events", []):
+        out.append({"title": e["title"], "location": e["location"], "start": e["start"], "end": e["end"],
+                    "allDay": e["allDay"], "calendar": label, "color": color, "link": e["link"],
+                    "description": e["description"]})
+    return out, ""
+
+
 def run(force=False):
     local = dt.datetime.now().astimezone().tzinfo
     now = dt.datetime.now(tz=local)
@@ -1007,12 +1061,20 @@ def run(force=False):
         start, end = int(e["start"]), int(e.get("end") or e["start"] + 3600000)
         if end < window_start.timestamp() * 1000 or start > window_end.timestamp() * 1000:
             continue
-        mine.append({"title": clean(e.get("title"), 120) or "(No title)", "location": clean(e.get("location"), 120),
+        mine.append({"title": clean(e.get("title"), 120) or "(No title)", "location": clean(e.get("location"), 300),
                      "start": start, "end": end, "allDay": False, "calendar": LOCAL_NAME, "color": LOCAL_COLOR,
-                     "link": "", "local": e["id"]})
+                     "link": "", "description": "", "local": e["id"]})
     if mine:
         per_cal.append(mine)
         status.append({"name": LOCAL_NAME, "color": LOCAL_COLOR, "events": len(mine), "error": "", "local": True})
+    for key, label, color in OAUTH_ACCOUNTS:
+        if not signed_in(key):
+            continue
+        evs, err = account_events(key, label, color, window_start, window_end)
+        if evs:
+            per_cal.append(evs)
+        if err:
+            status.append({"name": label, "color": color, "events": 0, "error": err})
     events = cap_events(per_cal, int(now.timestamp() * 1000))
     print(json.dumps({"ok": True, "calendars": status, "events": events,
                       "generated": int(time.time() * 1000)}, ensure_ascii=False))

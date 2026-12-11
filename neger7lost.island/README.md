@@ -39,13 +39,13 @@ the name, Enter to save), Remove (press twice; the laptop can't be removed), Reb
 uses.
 
 **Your own events.** The calendar's **Add event** takes a title, a start time on the selected
-day, a length and an optional place. They're kept in `neger7lost-island-events.json` on this
-machine, listed as **My events**, and remind you like the others. A × removes one.
+day, a length and an optional place. Pick **Add to**: **My events** (kept in
+`neger7lost-island-events.json` on this machine), or a connected Google / Outlook account (see
+*Sign in to Google and Outlook* below). They remind you like the others. A × removes one from My events.
 
 **Ask.** The top of the AI page sends a request to your assistant: it starts a T3 thread in the
 folder set by `assistantProject` in `neger7lost-island.json`, and that agent has its tools there
-(for example `omarchy-reminder`). Writing to Google or Outlook calendars needs a calendar tool
-connected to that agent; the island itself only reads calendars.
+(for example `omarchy-reminder`).
 
 **Errors and interruptions.** The island never shows "working" after a turn ended, and never
 "finished" for one that failed:
@@ -131,6 +131,32 @@ sent to the calendar's own server over HTTPS, at most every 10 minutes, and neve
 `bin/island-calendar` parses them itself (time zones, Windows zone names, RRULE / EXDATE /
 moved occurrences); `tests/calendar_test.py` covers it.
 
+## Sign in to Google and Outlook (to add events there)
+
+Reading uses the iCal links above. Adding events uses OAuth, and you approve it yourself on Google's
+or Microsoft's page: the island never sees your password. Each side needs a client ID you create once.
+
+**Google**: console.cloud.google.com → create a project → *APIs & Services* → enable *Google Calendar
+API* → *OAuth consent screen* (External; add your own email as a test user) → *Credentials* →
+*Create credentials* → *OAuth client ID* → type **Desktop app**. Copy the client ID (and secret).
+
+**Outlook / Microsoft 365**: entra.microsoft.com → *App registrations* → *New registration* →
+*Accounts in any organizational directory and personal Microsoft accounts* → Redirect URI
+**Public client (mobile & desktop)**, `http://localhost`. Under *API permissions* add the
+delegated **Calendars.ReadWrite** and **User.Read** (and **offline_access**). Copy the application (client) ID.
+
+Then save each client once (the secret is optional for Outlook):
+
+    echo '{"client_id":"…","client_secret":"…"}' | bin/island-oauth setup google
+    echo '{"client_id":"…","tenant":"common"}'   | bin/island-oauth setup outlook
+
+On the Calendar page, *Add event* now shows **Connect Google** / **Connect Outlook**; approve in the
+browser, then pick the account under **Add to**. `bin/island-oauth status` lists the connections
+(never tokens), `bin/island-oauth logout <google|outlook>` forgets one. Tokens live in
+`~/.config/omarchy/neger7lost-island-oauth.json` (mode 600) and are sent only to Google's or
+Microsoft's own endpoints. An event added to Google or Outlook shows on the island after the next
+calendar refresh (up to 10 minutes).
+
 ## Today: prayer times, weather, world clocks
 
 `bin/island-today`: prayer times from api.aladhan.com once a day, for the location in
@@ -205,7 +231,7 @@ omarchy-shell island toggle | open home|ai|media|timer|calendar|prayer|weather|s
 omarchy-shell island allow | always | deny          # answer the permission card
 omarchy-shell island pick 2                         # answer a one-question card with option 2
 omarchy-shell island timer 300 | stopwatch | stopTimer
-omarchy-shell island test permission|input|done|error|server|bt|question    # preview, with sound
+omarchy-shell island test permission|input|done|error|server|bt|question|event    # preview, with sound
 ```
 
 Suggested keybindings, in `~/.config/hypr/bindings.lua`:

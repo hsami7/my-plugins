@@ -30,7 +30,11 @@ Item {
     if (!(len > 0 && len <= 1440)) { eventError = island.tr("cal.evBadLength"); return }
     var start = dayStart(selected) + Number(t[1]) * 3600000 + Number(t[2]) * 60000
     eventError = ""
-    eventProc.command = [island.pluginDir + "/bin/island-calendar", "event-add", String(start), String(len), evTitle.text.trim(), evLocation.text.trim()]
+    eventError = ""
+    if (root.destination === "local")
+      eventProc.command = [island.pluginDir + "/bin/island-calendar", "event-add", String(start), String(len), evTitle.text.trim(), evLocation.text.trim()]
+    else
+      eventProc.command = [island.pluginDir + "/bin/island-oauth", "create", root.destination, String(start), String(len), evTitle.text.trim(), evLocation.text.trim()]
     eventProc.running = true
   }
 
@@ -39,11 +43,11 @@ Item {
     stdout: StdioCollector {
       onStreamFinished: {
         var d = Model.parseJson(this.text)
-        if (d && d.ok) { root.eventForm = false; root.island.typing = false; root.cal.refresh(false) }
+        if (d && d.ok) { root.eventForm = false; root.island.typing = false; root.cal.refresh(true) }
       }
     }
     stderr: StdioCollector {
-      onStreamFinished: if (this.text.trim()) root.eventError = Model.clean(this.text.replace(/^island-calendar: /, ""), 120)
+      onStreamFinished: if (this.text.trim()) root.eventError = Model.clean(this.text.replace(/^island-(calendar|oauth): /, ""), 120)
     }
   }
   Process {
@@ -52,12 +56,92 @@ Item {
   }
   property string hint: ""          // where to find the link, after a provider button
   property string confirmRemove: "" // calendar chip clicked once, waiting for a second click
+  property string openKey: ""       // agenda row opened to read its full details
+  // Where a new event goes: "local" (My events) or a connected account: "google" / "outlook".
+  property string destination: "local"
+  property bool destinationPicked: false
+  property var accounts: ({})
+  function refreshAccounts() { accountsProc.running = true }
+  function accountReady(key) { var a = accounts[key]; return !!a && a.connected }
+  Component.onCompleted: refreshAccounts()
+  Process {
+    id: accountsProc
+    command: [island.pluginDir + "/bin/island-oauth", "status"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var d = Model.parseJson(this.text)
+        if (d && d.accounts) root.accounts = d.accounts
+        if (root.destination !== "local" && !root.accountReady(root.destination)) root.destination = "local"
+        // Signed in to exactly one account: new events go there by default (once).
+        if (!root.destinationPicked) {
+          var ready = ["google", "outlook"].filter(function(k) { return root.accountReady(k) })
+          if (ready.length === 1) { root.destination = ready[0]; root.destinationPicked = true }
+        }
+      }
+    }
+  }
+  // Which account is waiting for its Client ID (from the connect screen).
+  property string setupAccount: ""
+  // Sign-in problems, shown in red right under the sign-in buttons.
+  property string signInError: ""
+  // The secret box: shown until a secret is saved, or when the user asks to change it.
+  property bool secretEditing: false
+  readonly property bool googleNeedsSecret: !!accounts.google && accounts.google.configured && !accounts.google.connected && (!accounts.google.secret || secretEditing)
+  // Google's client secret, typed into the island and sent on stdin (never on a command line).
+  Process {
+    id: secretProc
+    stdinEnabled: true
+    property string pending: ""
+    command: [island.pluginDir + "/bin/island-oauth", "secret", "google"]
+    onStarted: { secretProc.write(secretProc.pending + "\n"); secretProc.pending = ""; secretProc.stdinEnabled = false }
+    onExited: function(code) {
+      secretProc.stdinEnabled = true
+      if (code === 0) { secretField.text = ""; root.signInError = ""; root.secretEditing = false; root.refreshAccounts() }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: if (this.text.trim()) root.signInError = Model.clean(this.text.replace(/^island-oauth: /, ""), 160)
+    }
+  }
+  Process {
+    id: setupProc
+    property string account: ""
+    stderr: StdioCollector {
+      onStreamFinished: if (this.text.trim()) root.signInError = Model.clean(this.text.replace(/^island-oauth: /, ""), 160)
+    }
+    onExited: function(code) {
+      if (code !== 0) return
+      root.setupAccount = ""
+      root.refreshAccounts()
+      // Saved: go straight on to the browser sign-in.
+      loginProc.account = account
+      loginProc.command = [root.island.pluginDir + "/bin/island-oauth", "login", account]
+      loginProc.running = true
+      root.hint = root.island.tr("cal.signingIn").arg(account === "google" ? "Google" : "Outlook")
+    }
+  }
+  // Sign-in opens the browser; when it ends, pick up the new state.
+  Process {
+    id: loginProc
+    property string account: ""
+    onStarted: root.signInError = ""
+    onExited: function(code) {
+      root.refreshAccounts()
+      if (code === 0 && account !== "") { root.destination = account; root.hint = ""; root.signInError = "" }
+      else if (code !== 0 && root.signInError === "") root.signInError = root.island.tr("cal.signInFailed")
+      // Google refused the secret: bring the box back so it can be replaced.
+      if (code !== 0 && root.signInError.toLowerCase().indexOf("secret") >= 0) root.secretEditing = true
+    }
+    stderr: StdioCollector {
+      onStreamFinished: if (this.text.trim()) root.signInError = Model.clean(this.text.replace(/^island-oauth: /, ""), 160)
+    }
+  }
   Timer {
     id: confirmTimer
     interval: 4000
     onTriggered: root.confirmRemove = ""
   }
-  readonly property bool connectView: !cal.connected || adding
+  readonly property bool anyAccountReady: accountReady("google") || accountReady("outlook")
+  readonly property bool connectView: (!cal.connected && !anyAccountReady) || adding
 
   implicitHeight: connectView ? connectCol.implicitHeight : Style.space(260)
 
@@ -94,8 +178,10 @@ Item {
     return map
   }
   readonly property var agenda: Model.eventsOn(cal.events, selected)
-  // Room for five events, less when a calendar's error is shown above them.
-  readonly property int agendaRows: Math.max(3, 5 - Math.min(2, cal.problems.length))
+  function shiftMonth(d) { shown = new Date(shown.getFullYear(), shown.getMonth() + d, 1) }
+  // Left / Right page through the months while the calendar is open and nothing is being typed.
+  Shortcut { sequence: "Left"; enabled: root.visible && !root.island.typing && !root.eventForm; onActivated: root.shiftMonth(-1) }
+  Shortcut { sequence: "Right"; enabled: root.visible && !root.island.typing && !root.eventForm; onActivated: root.shiftMonth(1) }
 
   // ---------------------------------------------------------- connect
 
@@ -118,6 +204,195 @@ Item {
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.WordWrap
       maximumLineCount: 5
+    }
+    // Sign in with the account itself (OAuth): the island can then add events there.
+    Row {
+      spacing: Style.space(8)
+      Repeater {
+        model: ["google", "outlook"]
+        Chip {
+          readonly property bool ready: root.accountReady(modelData)
+          readonly property string label: modelData === "google" ? "Google" : "Outlook"
+          glyph: modelData === "google" ? "\u{F02AD}" : "\u{F0D22}"
+          tint: modelData === "google" ? "#60a5fa" : "#38bdf8"
+          text: ready ? label + "  \u{F012C}" : root.island.tr("cal.signInWith").arg(label)
+          primary: !ready
+          onClicked: {
+            if (ready) { root.destination = modelData; root.hint = root.accounts[modelData].email || label; return }
+            if (!(root.accounts[modelData] && root.accounts[modelData].configured)) {
+              // Not set up yet: ask for the client ID right here.
+              root.setupAccount = modelData
+              clientField.text = ""
+              root.hint = ""
+              clientField.forceActiveFocus()
+              return
+            }
+            root.hint = root.island.tr("cal.signingIn").arg(label)
+            loginProc.account = modelData
+            loginProc.command = [root.island.pluginDir + "/bin/island-oauth", "login", modelData]
+            loginProc.running = true
+          }
+        }
+      }
+    }
+    Row {
+      spacing: Style.space(8)
+      visible: !!root.accounts.google && root.accounts.google.secret && !root.accounts.google.connected && !root.googleNeedsSecret
+      Chip {
+        tint: root.island.subtle
+        glyph: "\u{F0219}"
+        text: root.island.tr("cal.changeSecret")
+        onClicked: { root.secretEditing = true; secretField.forceActiveFocus() }
+      }
+    }
+    // Sign-in problems, in red, right here.
+    PlainText {
+      visible: root.signInError !== ""
+      width: parent.width
+      text: root.signInError
+      color: root.island.bad
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+      maximumLineCount: 4
+      elide: Text.ElideNone
+    }
+    // Google's client secret, from the same Google page as the client ID.
+    Rectangle {
+      visible: root.googleNeedsSecret && root.setupAccount === ""
+      width: parent.width
+      height: secretCol.implicitHeight + Style.space(20)
+      radius: Style.space(12)
+      color: Qt.rgba(1, 1, 1, 0.06)
+      Column {
+        id: secretCol
+        x: Style.space(10); y: Style.space(10)
+        width: parent.width - Style.space(20)
+        spacing: Style.space(6)
+        PlainText {
+          width: parent.width
+          text: root.island.tr("cal.secretFor")
+          color: root.island.subtle
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 3
+          elide: Text.ElideNone
+        }
+        Rectangle {
+          width: parent.width
+          height: Style.space(32)
+          radius: Style.space(9)
+          color: Qt.rgba(1, 1, 1, 0.07)
+          border.width: 1
+          border.color: secretField.activeFocus ? root.island.accent : Qt.rgba(1, 1, 1, 0.1)
+          TextInput {
+            id: secretField
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(10); anchors.rightMargin: Style.space(10)
+            verticalAlignment: TextInput.AlignVCenter
+            color: root.island.textColor
+            selectionColor: root.island.accent
+            font.family: "monospace"
+            font.pixelSize: Style.font.bodySmall
+            clip: true
+            maximumLength: 200
+            echoMode: TextInput.Password
+            onActiveFocusChanged: if (activeFocus) root.island.typing = true
+            onAccepted: saveSecretChip.clicked(Qt.LeftButton)
+          }
+        }
+        Row {
+          width: parent.width
+          layoutDirection: Qt.RightToLeft
+          Chip {
+            id: saveSecretChip
+            primary: true
+            tint: root.island.accent
+            glyph: "\u{F012C}"
+            text: root.island.tr("cal.saveSecret")
+            enabledState: secretField.text.trim().length >= 8 && !secretProc.running
+            onClicked: { secretProc.pending = secretField.text.trim(); secretProc.running = true }
+          }
+        }
+      }
+    }
+    // Client ID for an account that isn't set up yet (not a secret; the password never comes here).
+    Rectangle {
+      visible: root.setupAccount !== ""
+      width: parent.width
+      height: clientCol.implicitHeight + Style.space(20)
+      radius: Style.space(12)
+      color: Qt.rgba(1, 1, 1, 0.06)
+      Column {
+        id: clientCol
+        x: Style.space(10); y: Style.space(10)
+        width: parent.width - Style.space(20)
+        spacing: Style.space(6)
+        PlainText {
+          width: parent.width
+          text: root.island.tr("cal.clientIdFor").arg(root.setupAccount === "google" ? "Google" : "Outlook")
+          color: root.island.subtle
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 3
+          elide: Text.ElideNone
+        }
+        Rectangle {
+          width: parent.width
+          height: Style.space(32)
+          radius: Style.space(9)
+          color: Qt.rgba(1, 1, 1, 0.07)
+          border.width: 1
+          border.color: clientField.activeFocus ? root.island.accent : Qt.rgba(1, 1, 1, 0.1)
+          TextInput {
+            id: clientField
+            anchors.fill: parent
+            anchors.leftMargin: Style.space(10); anchors.rightMargin: Style.space(10)
+            verticalAlignment: TextInput.AlignVCenter
+            color: root.island.textColor
+            selectionColor: root.island.accent
+            font.family: "monospace"
+            font.pixelSize: Style.font.bodySmall
+            clip: true
+            maximumLength: 200
+            onActiveFocusChanged: if (activeFocus) root.island.typing = true
+            onAccepted: saveClientChip.clicked(Qt.LeftButton)
+          }
+        }
+        Row {
+          width: parent.width
+          layoutDirection: Qt.RightToLeft
+          spacing: Style.space(8)
+          Chip {
+            id: saveClientChip
+            primary: true
+            tint: root.island.accent
+            glyph: "\u{F012C}"
+            text: root.island.tr("cal.saveClientId")
+            enabledState: clientField.text.trim().length >= 8 && !setupProc.running
+            onClicked: {
+              setupProc.account = root.setupAccount
+              setupProc.command = [root.island.pluginDir + "/bin/island-oauth", "setup", root.setupAccount, clientField.text.trim()]
+              setupProc.running = true
+            }
+          }
+          Chip {
+            tint: root.island.subtle
+            glyph: "\u{F0156}"
+            text: root.island.tr("vps.cancel")
+            onClicked: { root.setupAccount = ""; root.island.typing = false }
+          }
+        }
+      }
+    }
+    // Where the sign-in setup steps are (the README, next to the plugin).
+    Row {
+      spacing: Style.space(8)
+      Chip {
+        glyph: "\u{F02D7}"
+        tint: root.island.subtle
+        text: root.island.tr("cal.setupGuide")
+        onClicked: Quickshell.execDetached(["xdg-open", root.island.pluginDir + "/README.md"])
+      }
     }
     Row {
       spacing: Style.space(8)
@@ -257,7 +532,7 @@ Item {
         onClicked: root.cal.add(urlField.text.trim(), "")
       }
       Chip {
-        visible: root.cal.connected
+        visible: root.cal.connected || root.anyAccountReady
         tint: root.island.subtle
         glyph: "\u{F0156}"
         text: root.island.tr("vps.cancel")
@@ -315,7 +590,7 @@ Item {
                 anchors.margins: -Style.space(4)
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.shown = new Date(root.shown.getFullYear(), root.shown.getMonth() + modelData.d, 1)
+                onClicked: root.shiftMonth(modelData.d)
               }
             }
           }
@@ -389,10 +664,21 @@ Item {
     }
 
     // Agenda for the chosen day
-    Column {
+    // The right side scrolls as one: header, form and the whole day's agenda.
+    Flickable {
+      id: agendaFlick
       anchors.left: month.right
       anchors.leftMargin: Style.space(14)
       anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      contentHeight: agendaCol.implicitHeight
+      clip: true
+      interactive: contentHeight > height
+      boundsBehavior: Flickable.StopAtBounds
+      Column {
+      id: agendaCol
+      width: agendaFlick.width
       spacing: Style.space(6)
 
       Item {
@@ -451,7 +737,7 @@ Item {
         glyph: "\u{F0415}"
         tint: root.island.accent
         text: root.island.tr("cal.addEvent")
-        onClicked: { root.eventForm = true; evTitle.text = ""; evLocation.text = ""; evTime.text = "09:00"; evLength.text = "60" }
+        onClicked: { root.eventForm = true; root.refreshAccounts(); evTitle.text = ""; evLocation.text = ""; evTime.text = "09:00"; evLength.text = "60" }
       }
       Rectangle {
         visible: root.eventForm
@@ -464,6 +750,58 @@ Item {
           x: Style.space(10); y: Style.space(10)
           width: parent.width - Style.space(20)
           spacing: Style.space(8)
+          Column {
+            width: evFormCol.width
+            spacing: Style.space(4)
+            PlainText { text: root.island.tr("cal.evDest"); color: root.island.subtle; font.pixelSize: Style.font.caption }
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+              Chip {
+                text: root.island.tr("cal.myEvents")
+                primary: root.destination === "local"
+                tint: root.island.accent
+                onClicked: root.destination = "local"
+              }
+              Repeater {
+                model: ["google", "outlook"]
+                Chip {
+                  readonly property bool ready: root.accountReady(modelData)
+                  readonly property bool configured: !!root.accounts[modelData] && root.accounts[modelData].configured
+                  visible: ready || configured
+                  text: ready ? root.accounts[modelData].label : root.island.tr("cal.connectAccount").arg(root.accounts[modelData] ? root.accounts[modelData].label : modelData)
+                  primary: root.destination === modelData
+                  tint: root.island.accent
+                  onClicked: {
+                    if (ready) { root.destination = modelData; return }
+                    loginProc.account = modelData
+                    loginProc.command = [root.island.pluginDir + "/bin/island-oauth", "login", modelData]
+                    loginProc.running = true
+                  }
+                }
+              }
+            }
+            PlainText {
+              width: parent.width
+              visible: root.destination !== "local" && root.accountReady(root.destination)
+              text: root.accountReady(root.destination) ? root.island.tr("cal.evAddsTo").arg(root.accounts[root.destination].label).arg(root.accounts[root.destination].email || "") : ""
+              color: root.island.subtle
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              maximumLineCount: 1000
+              elide: Text.ElideNone
+            }
+            PlainText {
+              width: parent.width
+              visible: !root.accountReady("google") && !(root.accounts.google && root.accounts.google.configured) && !root.accountReady("outlook") && !(root.accounts.outlook && root.accounts.outlook.configured)
+              text: root.island.tr("cal.setupHint")
+              color: root.island.subtle
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+              maximumLineCount: 1000
+              elide: Text.ElideNone
+            }
+          }
           Column {
             width: evFormCol.width
             spacing: Style.space(3)
@@ -564,13 +902,24 @@ Item {
               }
             }
           }
+          // Where it goes: only the local calendar takes new events.
+          PlainText {
+            width: evFormCol.width
+            visible: root.destination === "local"
+            text: root.island.tr("cal.evSavesTo")
+            color: root.island.subtle
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+            maximumLineCount: 1000
+            elide: Text.ElideNone
+          }
           Row {
             spacing: Style.space(8)
             Chip {
               primary: true
               tint: root.island.accent
               glyph: "\u{F012C}"
-              text: root.island.tr("cal.evSave")
+              text: root.destination === "local" ? root.island.tr("cal.evSave") : root.island.tr("cal.evSaveTo").arg(root.accounts[root.destination] ? root.accounts[root.destination].label : "")
               enabledState: evTitle.text.trim() !== "" && !eventProc.running
               onClicked: root.saveEvent()
             }
@@ -599,7 +948,7 @@ Item {
       }
 
       Repeater {
-        model: root.agenda.slice(0, root.agendaRows)
+        model: root.agenda
         Rectangle {
           readonly property bool past: !modelData.allDay && modelData.end < root.island.clock.getTime()
           readonly property bool live: !modelData.allDay && modelData.start <= root.island.clock.getTime() && modelData.end > root.island.clock.getTime()
@@ -608,6 +957,14 @@ Item {
           radius: Style.space(10)
           color: live ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(1, 1, 1, 0.05)
           opacity: past ? 0.5 : 1
+          readonly property string rowKey: modelData.start + "|" + modelData.title
+          readonly property bool open: root.openKey === rowKey
+          // Click the row to read everything about the event; click again to close.
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.openKey = parent.open ? "" : parent.rowKey
+          }
           Rectangle {
             x: Style.space(6)
             anchors.verticalCenter: parent.verticalCenter
@@ -647,13 +1004,64 @@ Item {
               text: modelData.title
               font.bold: true
               font.pixelSize: Style.font.bodySmall
+              wrapMode: parent.parent.open ? Text.WordWrap : Text.NoWrap
+              maximumLineCount: parent.parent.open ? 1000 : 1
+              elide: parent.parent.open ? Text.ElideNone : Text.ElideRight
             }
             PlainText {
               width: parent.width
-              text: (modelData.allDay ? root.island.tr("cal.allDay") : root.fmtTime(modelData.start) + " – " + root.fmtTime(modelData.end))
+              visible: !parent.parent.open
+              text: modelData.calendar + "  ·  " + (modelData.allDay ? root.island.tr("cal.allDay") : root.fmtTime(modelData.start) + " – " + root.fmtTime(modelData.end))
                 + (modelData.location ? "  ·  " + modelData.location : "")
               color: root.island.subtle
               font.pixelSize: Style.font.caption
+            }
+            // Opened: the whole event, nothing cut off.
+            Column {
+              width: parent.width
+              visible: parent.parent.open
+              spacing: Style.space(4)
+              topPadding: Style.space(2)
+              PlainText {
+                width: parent.width
+                text: modelData.allDay ? root.island.tr("cal.allDay") : root.fmtTime(modelData.start) + " – " + root.fmtTime(modelData.end)
+                color: root.island.subtle
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                maximumLineCount: 1000
+                elide: Text.ElideNone
+              }
+              PlainText {
+                width: parent.width
+                visible: !!modelData.location
+                text: modelData.location || ""
+                color: root.island.subtle
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                maximumLineCount: 1000
+                elide: Text.ElideNone
+              }
+              Flickable {
+                id: descFlick
+                width: parent.width
+                visible: !!modelData.description
+                height: Math.min(descText.implicitHeight, Style.space(180))
+                contentWidth: width
+                contentHeight: descText.implicitHeight
+                clip: true
+                interactive: contentHeight > height
+                boundsBehavior: Flickable.StopAtBounds
+                PlainText {
+                  id: descText
+                  width: descFlick.width
+                  text: modelData.description || ""
+                  color: "#e5e5e5"
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 100000
+                  elide: Text.ElideNone
+                }
+              }
             }
           }
           Chip {
@@ -671,11 +1079,6 @@ Item {
           }
         }
       }
-      PlainText {
-        visible: root.agenda.length > root.agendaRows
-        text: root.island.tr("cal.more").arg(root.agenda.length - root.agendaRows)
-        color: root.island.subtle
-        font.pixelSize: Style.font.caption
       }
     }
   }
