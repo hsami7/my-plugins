@@ -5,11 +5,12 @@ import "../IslandModel.js" as Model
 
 // Omarchy's own toggles and indicators, through the shell's public IPC and
 // commands (the same ones the bar's indicators use):
-//   do not disturb · night light · stay awake      every 5 s, toggled here
+//   do not disturb · night light · stay awake      every 5 s open, 20 s closed
 //   reminders · passwordless sudo / login            every minute
 Item {
   id: root
 
+  property bool browsing: false
   property bool dnd: false
   property bool nightLight: false
   property bool stayAwake: false
@@ -106,6 +107,6 @@ Item {
     }
   }
 
-  Timer { interval: 5000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
+  Timer { interval: root.browsing ? 5000 : 20000; repeat: true; running: true; triggeredOnStart: true; onTriggered: if (!fast.running) fast.running = true }
   Timer { interval: 60000; repeat: true; running: true; triggeredOnStart: true; onTriggered: if (!slow.running) slow.running = true }
 }

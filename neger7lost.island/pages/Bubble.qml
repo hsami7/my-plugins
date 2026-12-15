@@ -28,7 +28,18 @@ Item {
   scale: want ? 1 : 0.96
   visible: opacity > 0.01
 
-  Behavior on x { NumberAnimation { duration: Style.duration(root.want ? 260 : 180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+  Behavior on x { NumberAnimation { duration: root.island.motionTime(root.want ? 270 : 175); easing.type: Easing.OutBack; easing.overshoot: root.island.bounce } }
+  // A taper between the two surfaces while the disc separates.
+  Rectangle {
+    readonly property real distance: Math.abs(root.x + root.size / 2 - root.anchorX)
+    visible: distance < root.size / 2 + root.gap && root.island.mode === "compact"
+    width: distance + root.size * 0.35
+    height: root.size * 0.72 * Math.max(0, 1 - distance / (root.size / 2 + root.gap))
+    radius: height / 2
+    x: root.side > 0 ? root.size / 2 - width : root.size / 2
+    anchors.verticalCenter: parent.verticalCenter
+    color: root.island.islandColor
+  }
   Behavior on opacity { NumberAnimation { duration: Style.duration(root.want ? 200 : 140); easing.type: Easing.OutCubic } }
   Behavior on scale { NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic } }
 
@@ -53,7 +64,7 @@ Item {
     }
     Spinner {
       anchors.centerIn: parent
-      visible: root.a.kind === "working" && root.want
+      visible: root.a.kind === "working" && root.want && root.island.displayed
       size: root.size - 4
       thickness: 1.5
       color: root.a.agent ? root.a.agent.color : root.island.accent
@@ -119,7 +130,7 @@ Item {
     }
 
     // music: the artwork, round
-    Rectangle {
+    Artwork {
       anchors.centerIn: parent
       visible: root.a.kind === "music"
       width: root.size - 6; height: width; radius: width / 2
@@ -132,10 +143,17 @@ Item {
         sourceSize.width: 64; sourceSize.height: 64
         asynchronous: true
       }
+      PlainText {
+        anchors.centerIn: parent
+        visible: !root.island.musicPlaying || !root.island.player || !root.island.player.trackArtUrl
+        text: root.island.musicPlaying ? "\u{F075A}" : "\u{F040A}"
+        style: Text.Outline
+        styleColor: "#111"
+      }
       RotationAnimator on rotation {
         from: 0; to: 360; duration: 9000
         loops: Animation.Infinite
-        running: root.a.kind === "music" && root.island.musicPlaying && root.want && Style.duration(100) > 0
+        running: root.a.kind === "music" && root.island.musicPlaying && root.want && root.island.displayed && Style.duration(100) > 0
       }
     }
   }
@@ -149,7 +167,7 @@ Item {
     onClicked: function(e) {
       var k = root.a.kind
       if (e.button === Qt.MiddleButton) {
-        if (k === "music" && root.island.player) root.island.player.togglePlaying()
+        if (k === "music" && root.island.player && root.island.player.canTogglePlaying) root.island.player.togglePlaying()
         else if (k === "timer") root.island.timerService.toggle()
         return
       }

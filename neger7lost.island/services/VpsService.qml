@@ -44,8 +44,8 @@ Item {
   // problem: "" when it recovered, else unreachable | disk | memory | cpu
   signal changed(var server, string problem, var sample)
 
-  function pollNow() {
-    cursor = 0
+  function pollNow(index) {
+    cursor = Number(index) || 0
     tick()
   }
 
@@ -71,6 +71,7 @@ Item {
     var cur = h[host] || { cpu: [], mem: [], rx: [], tx: [] }
     if (sample.ok) {
       h[host] = {
+        gpu: sample.gpu >= 0 ? Model.pushHistory(cur.gpu || [], sample.gpu, 60) : [],
         cpu: Model.pushHistory(cur.cpu, sample.cpu, 60),
         mem: Model.pushHistory(cur.mem, sample.memPercent, 60),
         rx: Model.pushHistory(cur.rx, sample.rx, 60),

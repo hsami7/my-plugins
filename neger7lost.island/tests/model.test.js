@@ -4,10 +4,18 @@ const path = require("path")
 const assert = require("assert")
 
 const src = fs.readFileSync(path.join(__dirname, "..", "IslandModel.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const M = new Function(src + "\nreturn { AGENTS, parsePrivacy, withLaptop, clean, cleanBlock, parseRequest, parseToday, prayerSchedule, weatherInfo, parseCalendar, eventsOn, nextEvent, parseState, parseProcs, parseUsage, buildAgents, settleSessions, applyT3, parseT3, t3Transitions, isError, collapseErrors, sessionTitle, freshEvents, isStrong, parseVps, vpsHealth, vpsProblem, validServers, pushHistory, formatKb, formatRate, formatDuration }")()
+const M = new Function(src + "\nreturn { localFiles, lyrics, lyricAt, selectPlayer, ordered, enqueue, AGENTS, parsePrivacy, withLaptop, clean, cleanBlock, parseRequest, parseToday, prayerSchedule, weatherInfo, parseCalendar, eventsOn, nextEvent, parseState, parseProcs, parseUsage, buildAgents, settleSessions, applyT3, parseT3, t3Transitions, isError, collapseErrors, sessionTitle, freshEvents, isStrong, parseVps, vpsHealth, vpsProblem, validServers, pushHistory, formatKb, formatRate, formatDuration }")()
 
 let n = 0
 function test(name, fn) { fn(); n++; console.log("ok -", name) }
+
+test("shelf keeps local shortcuts across URI, GNOME and plain path drops", () => {
+  assert.deepStrictEqual(M.localFiles("copy\n#ignore\r\nfile:///tmp/a%20b\r\nfile://localhost/tmp/a%20b\nfile:/tmp/foo\r12:4\r\n/tmp/100% #.txt"), [
+    "file:///tmp/a%20b", "file:///tmp/foo", "file:///tmp/100%25%20%23.txt"
+  ])
+  assert.deepStrictEqual(M.localFiles("file://remote/tmp/file\nhttps://example.org\nfile:///tmp/%00\nfile:///tmp/%ff\nrelative"), [])
+  assert.strictEqual(M.localFiles(Array.from({length:30}, (_,i) => "/tmp/" + i).join("\n")).length, 24)
+})
 
 test("clean strips control chars and bounds length", () => {
   assert.strictEqual(M.clean("a\u0000b\nc", 50), "a b c")
@@ -319,6 +327,78 @@ test("errors expire after 10 minutes and repeats collapse into one line", () => 
   assert.strictEqual(M.isError(list[0], 1000 + 10 * 60000 + 1), false)
   assert.strictEqual(M.isError(list[0], 1000 + 9 * 60000), true)
   assert.strictEqual(M.collapseErrors(list, 2 * 3600000).length, 3)
+})
+
+test("T3 clears pre-review Codex waits and keeps actual pending approvals", () => {
+  const s = { key: "codex:a", agent: "codex", host: "t3", t3Thread: "11111111-aaaa",
+    state: "waiting", attention: {level: "permission"} }
+  const run = {thread: s.t3Thread, provider: "codex", status: "running", requestedAt: 123}
+  const apply = r => M.applyT3([s], M.parseT3(JSON.stringify({ok:true, runs:[r]})), 1000)[0]
+  assert.strictEqual(apply(run).state, "working")
+  assert.strictEqual(apply(run).attention, null)
+  const pending = apply({...run, waiting:true, requestId:"req1", requestLevel:"permission"})
+  assert.strictEqual(pending.state, "waiting")
+  assert.strictEqual(pending.attention.level, "permission")
+  assert.strictEqual(apply({...run, status:"completed"}).state, "idle")
+})
+
+test("LRC offsets, repeated timestamps and seeking before the opening line", () => {
+  const rows = M.lyrics("[offset:200]\n[00:01.20][00:04.2]One\n[00:03.00]Two")
+  assert.strictEqual(M.lyricAt(rows,0.9), "")
+  assert.strictEqual(M.lyricAt(rows,1.1), "One")
+  assert.strictEqual(M.lyricAt(rows,3.5), "Two")
+  assert.strictEqual(M.lyricAt(rows,4.5), "One")
+  assert.deepStrictEqual(M.lyrics("untimed"), [])
+})
+
+test("server detail samples include process and GPU information, missing data stays unknown", () => {
+  const sample = M.parseVps(JSON.stringify({ok:true, procs:"2/12", wifi:120, gpu:52, top:[{pid:42, age:90,rss:2048,name:"app"}]}))
+  assert.strictEqual(sample.wifi, 100)
+  assert.strictEqual(sample.gpu,52)
+  assert.strictEqual(sample.procs,"2/12")
+  assert.strictEqual(sample.top[0].pid,42)
+  assert.strictEqual(sample.top[0].rss,2048)
+  assert.strictEqual(M.parseVps('{"ok":true}').gpu,-1)
+})
+
+test("unanswered cards settle when their terminal process is gone", () => {
+  const s = {state:"waiting",host:"terminal",pid:12,updated:2,attention:{level:"permission"}}
+  assert.strictEqual(M.settleSessions([s],{pids:{"13":true}},30000)[0].state,"idle")
+  assert.strictEqual(M.settleSessions([s],{pids:{"12":true}},30000)[0].state,"waiting")
+})
+
+test("pause preserves the last audible tab, play wins and stop clears it", () => {
+  const a = { dbusName: "a", playbackState: 2, trackTitle: "A" }
+  const b = { dbusName: "b", playbackState: 2, trackTitle: "B" }
+  assert.strictEqual(M.selectPlayer([a,b], "b", 2), b)
+  a.isPlaying = true
+  assert.strictEqual(M.selectPlayer([a,b], "b", 2), a)
+  b.trackTitle = ""
+  assert.strictEqual(M.selectPlayer([b], "b", 2), b)
+  b.playbackState = 0
+  b.trackTitle = "stale"
+  assert.strictEqual(M.selectPlayer([b], "b", 2), null)
+  assert.strictEqual(M.selectPlayer([], "b", 2), null)
+})
+
+test("queue coalesces updates and preserves urgent and oldest entries", () => {
+  const item = (group, priority, at) => ({ group, priority, at })
+  let queue = [item("a", 1, 1), item("b", 2, 2)]
+  queue = M.enqueue(queue, item("c", 2, 3), 2)
+  assert.deepStrictEqual(queue.map(x => x.group), ["b","c"])
+  queue = M.enqueue(queue, item("b", 2, 4), 2)
+  assert.deepStrictEqual(queue.map(x => x.group), ["c","b"])
+})
+
+test("preferences preserve new tabs and ignore duplicates or unknown ids", () => {
+  assert.deepStrictEqual(M.ordered(["a","b","c"], ["c","bad","c"]), ["c","a","b"])
+})
+
+test("usage is optional and reported zero is distinct from missing", () => {
+  const sessions = M.parseState(JSON.stringify({sessions: {a:{agent:"claude", tokens: 21, costUsd: 0}, b:{agent:"codex"}}})).sessions
+  assert.strictEqual(sessions[0].tokens, 21)
+  assert.strictEqual(sessions[0].costUsd, 0)
+  assert.strictEqual(sessions[1].tokens, -1)
 })
 
 console.log(`\n${n} tests passed`)

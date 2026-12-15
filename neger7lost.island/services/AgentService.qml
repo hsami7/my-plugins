@@ -6,7 +6,7 @@ import "../IslandModel.js" as Model
 
 // Everything the island knows about your agents:
 // - which are installed and connected (island-setup status, every few minutes)
-// - which run right now, and where (ps, every 4 s)
+// - which run right now, and where (ps, every 1.8–6 s)
 // - what each session is doing (the hook state file, on every change)
 // - their 5-hour / weekly limits (the Agents panel's usage cache)
 // It emits `fresh` for every new event the hooks recorded, so the island can
@@ -102,8 +102,9 @@ Item {
     var body = { behavior: behavior }
     if (behavior === "answer") body.picks = picks
     var p = answerComp.createObject(root, {
-      command: ["sh", "-c", "mkdir -p -m 700 \"$1/replies\" && printf '%s' \"$3\" > \"$1/replies/$2.tmp\" && mv -f \"$1/replies/$2.tmp\" \"$1/replies/$2\"",
-        "sh", root.runtimeDir, req.id, JSON.stringify(body)]
+      payload: JSON.stringify(body),
+      command: ["sh", "-c", "umask 077; mkdir -p -m 700 \"$1/replies\" && cat > \"$1/replies/$2.tmp\" && mv -f \"$1/replies/$2.tmp\" \"$1/replies/$2\"",
+        "sh", root.runtimeDir, req.id]
     })
     p.running = true
     return true
@@ -113,6 +114,9 @@ Item {
     id: answerComp
     Process {
       id: ap
+      property string payload
+      stdinEnabled: true
+      onStarted: { write(payload); stdinEnabled = false }
       onExited: ap.destroy()
     }
   }
@@ -167,14 +171,21 @@ Item {
         if (s.state !== "waiting" || !s.request || !s.attention) continue
         root.fresh({ seq: s.attention.seq, key: s.key, agent: s.agent, host: s.host, level: s.attention.level,
           quiet: false, restore: true, message: s.attention.message, project: s.project, at: s.attention.at })
-        break
       }
       return
     }
     if (seq < lastSeq) { lastSeq = seq; return } // state file was reset
     var evs = Model.freshEvents(stateData.events, lastSeq)
     lastSeq = seq
-    if (evs.length) root.fresh(evs[0])
+    var seen = {}
+    for (var i = 0; i < evs.length; i++) {
+      var e = evs[i], s = sessionByKey(e.key)
+      if (e.host === "t3" && e.agent === "codex" && e.level === "permission") continue
+      if (seen[e.key] || (s && s.attention && s.attention.seq > e.seq)) continue
+      if (Model.isStrong(e.level) && e.level !== "error" && (!s || s.state !== "waiting")) continue
+      seen[e.key] = true
+      root.fresh(e)
+    }
   }
 
   // ---------------------------------------------------------------- scanning
@@ -207,7 +218,7 @@ Item {
   Timer {
     // The watch usually delivers at once; this is the fallback that also
     // picks up T3's inhibitor change, so "finished" is never seconds late.
-    interval: 1200
+    interval: root.attentionAgent || root.workingAgents.length ? 1800 : 6000
     repeat: true
     running: true
     triggeredOnStart: true
@@ -229,6 +240,18 @@ Item {
         var next = Model.parseT3(this.text)
         var prev = root.t3
         root.t3 = next
+        // T3 owns Codex approvals. Announce each outstanding runtime request
+        // once and clear it as soon as the projection says it was answered.
+        if (next) for (var run of next.runs) {
+          if (!run.waiting || !run.requestId || (run.agent !== "codex" && !run.questions.length)) continue
+          if (prev && prev.runs.some(function(old) { return old.thread === run.thread && old.requestId === run.requestId })) continue
+          var session = root.sessions.find(function(item) {
+            return !item.remote && item.host === "t3" && item.state === "waiting"
+              && (item.key === "t3:" + run.thread || (!run.child && item.t3Thread === run.thread))
+          })
+          if (session && !session.request) root.fresh({ key: session.key, agent: run.agent, host: "t3", level: run.requestLevel,
+            project: run.project, message: run.title, at: Date.now(), restore: !prev, runtimeId: run.requestId })
+        }
         // A run that failed (or finished with no hook to say so): announce it.
         var evs = Model.t3Transitions(prev, next, root.sessions)
         for (var i = 0; i < evs.length; i++) {
@@ -242,8 +265,8 @@ Item {
   }
 
   Timer {
-    // Every 2 s while T3 Code is open; T3 writes its state as runs change.
-    interval: 2000
+    // Every 2 s during work, 4.5 s while idle; T3 writes its state as runs change.
+    interval: root.t3Procs.t3Busy ? 2000 : 4500
     repeat: true
     running: root.pluginDir !== "" && !!root.procs.t3App
     triggeredOnStart: true
@@ -292,7 +315,7 @@ Item {
   }
 
   Timer {
-    interval: 120000
+    interval: root.attentionAgent || root.workingAgents.length ? 1800 : 600000
     repeat: true
     running: true
     triggeredOnStart: true

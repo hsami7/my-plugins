@@ -1,4 +1,5 @@
 import QtQuick
+import Quickshell.Services.Pipewire
 import qs.Commons
 import "../components"
 import "../IslandModel.js" as Model
@@ -74,14 +75,23 @@ Item {
       font.pixelSize: Style.font.subtitle
     }
 
-    Rectangle {
-      visible: root.kind === "music"
+    Artwork {
+      visible: root.kind === "music" && !root.island.movingCover
       width: root.iconSize; height: root.iconSize
       anchors.centerIn: parent
       radius: Style.space(4)
       color: root.island.faint
       clip: true
+      scale: root.island.musicPlaying ? 1 : 0.86
+      Behavior on scale { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+      PlainText {
+        visible: cover.status !== Image.Ready
+        anchors.centerIn: parent
+        text: "\u{F075A}"
+        font.pixelSize: root.iconSize * 0.8
+      }
       Image {
+        id: cover
         anchors.fill: parent
         source: root.kind === "music" && root.island.player ? (root.island.player.trackArtUrl || "") : ""
         fillMode: Image.PreserveAspectCrop
@@ -133,6 +143,7 @@ Item {
     readonly property bool hasRing: root.kind === "timer" && root.island.timerService.kind === "timer"
     readonly property string count: {
       var isl = root.island
+      if (root.kind === "idle" && isl.recording) return isl.recordingTime
       if (root.kind === "timer") return isl.timerService.label
       if (root.kind === "event" && root.p.event) {
         var mins = Math.round((root.p.event.start - isl.clock.getTime()) / 60000)
@@ -140,12 +151,45 @@ Item {
       }
       return ""
     }
-    readonly property bool used: hasBars || hasRing || count !== ""
+    readonly property bool hasCover: root.kind === "attention" && !!root.island.player
+      && root.island.disabledKinds.indexOf("music") < 0 && !root.island.sharing
+    readonly property bool used: hasCover || hasBars || hasRing || count !== ""
     anchors.right: privacyPill.left
     anchors.rightMargin: used ? Style.space(privacyPill.visible ? 6 : 0) : 0
     anchors.verticalCenter: parent.verticalCenter
-    width: hasBars ? bars.implicitWidth : (count !== "" ? countText.implicitWidth : 0) + (hasRing ? root.iconSize * 0.9 + Style.space(5) : 0)
+    width: hasCover ? root.iconSize : hasBars ? bars.implicitWidth : (count !== "" ? countText.implicitWidth : 0) + (hasRing ? root.iconSize * 0.9 + Style.space(5) : 0)
     height: root.iconSize
+  }
+
+  Artwork {
+    anchors.centerIn: extras
+    width: root.iconSize; height: width
+    visible: extras.hasCover
+    radius: Style.space(4)
+    color: root.island.faint
+    Image {
+      id: smallCover
+      anchors.fill: parent
+      source: extras.hasCover ? root.island.player.trackArtUrl || "" : ""
+      sourceSize.width: 64; sourceSize.height: 64
+      fillMode: Image.PreserveAspectCrop
+      asynchronous: true
+    }
+    Rectangle {
+      anchors.fill: parent
+      color: root.island.musicPlaying ? "transparent" : "#70000000"
+      PlainText {
+        anchors.centerIn: parent
+        visible: !root.island.musicPlaying || smallCover.status !== Image.Ready
+        text: root.island.musicPlaying ? "\u{F075A}" : "\u{F040A}"
+        font.pixelSize: root.iconSize * 0.8
+      }
+    }
+    MouseArea {
+      anchors.fill: parent
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.island.expand("media")
+    }
   }
 
   PlainText {
@@ -161,27 +205,51 @@ Item {
       : root.p.event ? root.p.event.color : root.island.accent
   }
 
-  Row {
+  // Only bind the output meter while it is actually being displayed.
+  PwNodePeakMonitor {
+    id: meter
+    enabled: root.visible && root.shown && extras.hasBars && root.island.musicPlaying && root.motion && root.island.displayed
+    node: enabled ? Pipewire.defaultAudioSink : null
+    property var samples: [0,0,0,0,0]
+    onPeakChanged: samples = [Math.min(1, peak * 1.25)].concat(samples.slice(0,4))
+  }
+  Item {
     id: bars
-    visible: root.kind === "music"
+    implicitWidth: Style.space(22)
+    width: implicitWidth
+    height: root.height
+    visible: extras.hasBars
     anchors.right: extras.right
     anchors.verticalCenter: parent.verticalCenter
-    spacing: Style.space(2)
-    Repeater {
-      model: 4
-      Rectangle {
-        width: Style.space(2.5)
-        radius: width / 2
-        anchors.verticalCenter: parent.verticalCenter
-        color: root.island.accent
-        height: root.iconSize * 0.45
-        SequentialAnimation on height {
-          running: root.kind === "music" && root.shown && root.motion
-          loops: Animation.Infinite
-          NumberAnimation { to: root.iconSize * (0.55 + 0.4 * ((index * 37) % 10) / 10); duration: 260 + index * 70; easing.type: Easing.InOutSine }
-          NumberAnimation { to: root.iconSize * 0.25; duration: 300 + index * 50; easing.type: Easing.InOutSine }
+    Row {
+      visible: root.island.musicPlaying
+      anchors.centerIn: parent
+      spacing: Style.space(2)
+      Repeater {
+        model: 5
+        Rectangle {
+          width: Style.space(2.5)
+          radius: width / 2
+          anchors.verticalCenter: parent.verticalCenter
+          color: root.island.artColor
+          height: root.iconSize * (0.18 + (meter.enabled ? meter.samples[index] : 0.45) * [0.45,0.72,0.82,0.62,0.4][index])
+          Behavior on height { NumberAnimation { duration: Style.duration(85) } }
         }
       }
+    }
+    PlainText {
+      anchors.centerIn: parent
+      visible: !root.island.musicPlaying
+      text: "\u{F040A}"
+      color: root.island.artColor
+      font.pixelSize: Style.font.subtitle
+    }
+    MouseArea {
+      anchors.fill: parent
+      enabled: !!root.island.player && root.island.player.canTogglePlaying
+      acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.island.player.togglePlaying()
     }
   }
 
@@ -197,6 +265,12 @@ Item {
     animated: false
   }
 
+  Rectangle {
+    visible: root.island.minimal && root.kind === "idle" && !root.island.privacyService.any
+    width: Style.space(26); height: Style.space(3); radius: height/2
+    color: root.island.subtle
+    anchors.centerIn: parent
+  }
   // ---------------------------------------------------------- middle
 
   TextMetrics {
@@ -219,13 +293,14 @@ Item {
     color: root.kind === "attention" ? root.island.warn : root.island.textColor
     text: {
       var isl = root.island
+      if (isl.minimal && (root.kind === "idle" || root.kind === "music")) return ""
       if (!root.agent && root.kind === "attention") return ""
       if (root.kind === "attention") {
         return root.agent.attention && root.agent.attention.level === "permission"
           ? isl.tr("compact.permission") : isl.tr("compact.needsYou")
       }
       // A meeting: its title here, its countdown on the right.
-      if (root.kind === "event") return root.p.event.title
+      if (root.kind === "event") return isl.sharing ? isl.tr("activity.event") : root.p.event.title
       if (root.kind === "prayer") {
         var pm = Math.max(1, Math.round((root.p.prayer.at - isl.clock.getTime()) / 60000))
         return isl.tr("prayer.inMinutes").arg(root.p.prayer.name).arg(pm)

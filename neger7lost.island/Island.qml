@@ -39,21 +39,35 @@ Item {
 
   WatchedFile { id: configFile; path: root.configPath }
   readonly property var cfg: Model.parseJson(configFile.text) || ({})
+  readonly property var disabledKinds: Array.isArray(opt("disabled", [])) ? opt("disabled", []) : []
   function opt(key, fallback) {
-    var v = cfg[key]
+    var v = changes && changes[key] !== undefined ? changes[key] : cfg[key]
     return v === undefined || v === null ? fallback : v
   }
 
   readonly property bool soundOn: opt("sound", true) !== false
   readonly property bool soundOnDone: opt("soundOnDone", true) !== false
   readonly property real volume: Model.num(opt("volume", 0.8), 0, 1.5, 0.8)
-  readonly property int compactWidth: Style.space(Model.num(opt("compactWidth", 210), 120, 420, 210))
+  readonly property string displayId: targetScreen ? targetScreen.name : ""
+  readonly property var layouts: opt("layouts", {}) || {}
+  readonly property var layout: layouts[displayId] || {}
+  readonly property bool minimal: layout.minimal === true
+  readonly property int compactWidth: minimal && primary.kind === "idle" && !privacy.any ? Style.space(66)
+    : minimal && primary.kind === "music" && !privacy.any ? Style.space(94)
+    : Style.space(Model.num(layout.compactWidth || opt("compactWidth", 210), 120, 420, 210))
+  function layoutOption(key, value) {
+    var map = Object.assign({}, layouts)
+    var item = Object.assign({}, layout)
+    item[key] = value
+    map[displayId] = item
+    setOption("layouts", map)
+  }
   readonly property string clockFormat: Model.clean(opt("clockFormat", "ddd  h:mm AP"), 40)
   readonly property bool hideOnFullscreen: opt("hideOnFullscreen", true) !== false
   readonly property bool autoOpen: opt("autoOpen", true) !== false
   readonly property bool peekOnDone: opt("peekOnDone", true) !== false
   readonly property int collapseDelay: Model.num(opt("collapseDelay", 1200), 100, 5000, 1200)
-  readonly property var servers: Model.withLaptop(Model.validServers(opt("vps", [])), opt("watchLaptop", true) !== false, tr("vps.laptop"))
+  readonly property var servers: Model.withLaptop(Model.validServers(opt("vps", [])), opt("watchLaptop", true) !== false, opt("laptopName", tr("vps.laptop")))
   readonly property color islandColor: {
     var c = String(opt("color", "#000000"))
     if (c === "theme") return Commons.Color.background
@@ -63,7 +77,7 @@ Item {
   // ------------------------------------------------------------ palette
 
   readonly property color textColor: "#f4f4f5"
-  readonly property color subtle: Qt.rgba(1, 1, 1, 0.55)
+  readonly property color subtle: "#acacb3"
   readonly property color faint: Qt.rgba(1, 1, 1, 0.08)
   readonly property color accent: Commons.Color.accent
   readonly property color good: "#4ade80"
@@ -184,8 +198,19 @@ Item {
 
   // Do not disturb, night light, stay awake, reminders, passwordless warnings:
   // what the bar's indicators showed, now on the island.
-  StatusService { id: status }
+  StatusService { id: status; browsing: root.expanded }
   readonly property var statusService: status
+
+  ActivityService { id: activity; island: root }
+  readonly property var live: activity
+  property real recordingSince: 0
+  readonly property bool recording: privacy.use.screen.some(function(app) { return app.app === "Screen recording" })
+  onRecordingChanged: recordingSince = recording ? Date.now() : 0
+  readonly property string recordingTime: {
+    if (!recordingSince) return ""
+    var s = Math.max(0, Math.floor((clock.getTime() - recordingSince) / 1000))
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0")
+  }
 
   PluginService { id: pluginSvc }
   readonly property var pluginService: pluginSvc
@@ -202,7 +227,8 @@ Item {
     onPluggedChanged: function(plugged, pct) {
       root.showBatteryPeek(plugged ? "battery-in" : "battery-out", pct,
         plugged ? root.tr("battery.charging") : root.tr("battery.unplugged"),
-        root.tr("battery.profile." + battery.profile),
+        plugged && battery.dev && battery.dev.timeToFull > 0 ? root.tr("battery.fullIn").arg(Model.formatDuration(battery.dev.timeToFull))
+          : root.tr("battery.profile." + battery.profile),
         plugged ? root.good : root.textColor,
         plugged ? "\u{F0084}" : "\u{F0081}")
       root.ring(plugged ? "done" : "attention")
@@ -211,7 +237,8 @@ Item {
     onLowBattery: function(pct, critical) {
       root.showBatteryPeek("battery-low", pct,
         critical ? root.tr("battery.critical") : root.tr("battery.low"),
-        root.tr("battery.profile." + battery.profile),
+        plugged && battery.dev && battery.dev.timeToFull > 0 ? root.tr("battery.fullIn").arg(Model.formatDuration(battery.dev.timeToFull))
+          : root.tr("battery.profile." + battery.profile),
         critical ? root.bad : root.warn,
         critical ? "\u{F0083}" : "\u{F007B}")
       root.ring("attention")
@@ -235,24 +262,50 @@ Item {
   readonly property var agentService: agents
   readonly property var vpsService: vps
 
-  // Music: whatever plays, else the first player with a track.
-  readonly property var player: {
-    var list = Mpris.players ? Mpris.players.values : []
-    var fallback = null
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].isPlaying) return list[i]
-      if (!fallback && list[i].trackTitle) fallback = list[i]
-    }
-    return fallback
+  property string lastPlayer: ""
+  property string chosenPlayer: ""
+  readonly property var players: (Mpris.players ? Mpris.players.values : []).filter(function(p) {
+    return p.isPlaying || p.playbackState === MprisPlaybackState.Paused && (p.trackTitle || p.trackArtist || p.trackArtUrl || p.dbusName === root.lastPlayer)
+  })
+  readonly property var player: players.find(function(p) { return p.dbusName === root.chosenPlayer })
+    || Model.selectPlayer(players, lastPlayer, MprisPlaybackState.Paused)
+  onPlayersChanged: if (chosenPlayer && !players.some(function(p) { return p.dbusName === root.chosenPlayer })) chosenPlayer = ""
+  function switchPlayer(direction) {
+    if (players.length > 1) chosenPlayer = players[(players.indexOf(player) + direction + players.length) % players.length].dbusName
+  }
+  function adjustVolume(delta) {
+    if (player && player.volumeSupported) player.volume = Math.max(0,Math.min(1,player.volume + delta))
+    else if (player) Quickshell.execDetached(["wpctl","set-volume","-l","1","@DEFAULT_AUDIO_SINK@",delta > 0 ? "5%+" : "5%-"])
   }
   readonly property bool musicPlaying: !!player && player.isPlaying
+  readonly property string audible: musicPlaying ? player.dbusName : ""
+  onAudibleChanged: if (audible) lastPlayer = audible
+  ColorQuantizer {
+    id: palette
+    source: root.player ? root.player.trackArtUrl || "" : ""
+    depth: 1
+    rescaleSize: 32
+  }
+  readonly property color artColor: {
+    if (!player || !player.trackArtUrl || !palette.colors.length) return accent
+    var c = palette.colors[0]
+    if (c.hslHue < 0) return accent
+    return Qt.hsla(c.hslHue, c.hslSaturation, Math.max(0.65, c.hslLightness), 1)
+  }
 
   TimerService {
     id: timer
     onFinished: {
       root.showPeek({ level: "timer", name: "", color: root.accent, icon: "", under: "",
-        titleKey: "timer.done", message: "", project: "", key: "", host: "" })
+        titleKey: timer.phase ? "timer." + timer.phase + "Start" : "timer.done", page: "timer", message: "", project: "", key: "", host: "" })
       root.ring("attention")
+      root.nudge()
+    }
+    onSleepFinished: {
+      if (root.player && root.player.isPlaying) root.player.pause()
+      root.showPeek({ level: "timer", name: "", color: root.accent, icon: "", under: "",
+        titleKey: "timer.sleepDone", page: "media", message: "", project: "", key: "", host: "" })
+      root.ring("done")
       root.nudge()
     }
   }
@@ -260,13 +313,31 @@ Item {
 
   // A new track: a short peek with its artwork (only while nothing else is up).
   readonly property bool peekOnTrackChange: opt("peekOnTrackChange", true) !== false
+  property real lastTrackPeek: 0
   property string lastTrack: ""
   readonly property string trackKey: player ? (player.trackTitle || "") + "\u0001" + (player.trackArtist || "") : ""
   onTrackKeyChanged: {
     var prev = lastTrack
     lastTrack = trackKey
     if (!peekOnTrackChange || !prev || !trackKey || !musicPlaying || mode !== "compact") return
-    showPeek({ level: "track", name: player.trackTitle || "", color: accent, icon: "", under: "",
+    trackDelay.restart()
+  }
+  Timer {
+    id: trackDelay
+    interval: 350
+    onTriggered: {
+      if (root.opt("dedupe",true)) osdCheck.running = true
+      else root.trackBanner()
+    }
+  }
+  Process {
+    id: osdCheck
+    command: ["omarchy-shell","osd","state"]
+    stdout: StdioCollector { onStreamFinished: if (this.text.trim() !== "open") root.trackBanner() }
+  }
+  function trackBanner() {
+    if (!player || !musicPlaying || mode !== "compact") return
+    showPeek({ level: "track", group: "track", name: player.trackTitle || "", color: accent, icon: "", under: "",
       art: player.trackArtUrl || "", titleKey: "", title: player.trackTitle || "",
       message: player.trackArtist || "", project: "", key: "", host: "" })
   }
@@ -298,7 +369,14 @@ Item {
   onConnectedKeyChanged: {
     var before = lastConnected ? lastConnected.split(",") : []
     lastConnected = connectedKey
-    if (!showHeadset || !headset) return
+    if (!showHeadset) return
+    if (before.some(function(addr) { return root.connectedKey.split(",").indexOf(addr) < 0 }))
+      activity.notify("disconnected", "\u{F00B2}", "", undefined, false)
+    if (!headset) {
+      if (connectedKey.split(",").some(function(addr) { return !!addr && before.indexOf(addr) < 0 }))
+        activity.notify("connected", "\u{F00AF}", "", undefined, false)
+      return
+    }
     if (before.indexOf(headset.address) < 0 && connectedKey.split(",").indexOf(headset.address) >= 0)
       btPeek.restart()   // a moment later, once BlueZ reports its battery
   }
@@ -306,7 +384,7 @@ Item {
     id: btPeek
     interval: 2500
     onTriggered: {
-      if (!root.headset || root.mode !== "compact") return
+      if (!root.headset) return
       // Like the charger banner: the headset in a ring of its battery.
       var pct = root.headsetBattery
       var col = pct < 0 ? root.accent : pct <= root.lowBattery ? root.bad : pct <= 35 ? root.warn : root.good
@@ -329,6 +407,10 @@ Item {
     }
   }
 
+  // A meeting pill the user has looked at (a click on the island) stays away.
+  property string dismissedMeeting: ""
+  function meetingKey(ev) { return ev ? ev.start + "|" + ev.title : "" }
+
   // Everything live, most important first. The first takes the island, the
   // second and third split off as bubbles on its right and left.
   readonly property var activities: {
@@ -336,13 +418,16 @@ Item {
     if (agents.attentionAgent) out.push({ kind: "attention", id: "a:" + agents.attentionAgent.id, agent: agents.attentionAgent })
     // A meeting about to start (or just started), a prayer coming up.
     var ev = calendar.next
-    if (ev && calendar.nextIn < 15 * 60000 && calendar.nextIn > -5 * 60000) out.push({ kind: "event", id: "event", event: ev })
+    if (ev && calendar.nextIn < 15 * 60000 && calendar.nextIn > -5 * 60000 && root.meetingKey(ev) !== root.dismissedMeeting)
+      out.push({ kind: "event", id: "event", event: ev })
     var w = agents.workingAgents
     for (var i = 0; i < w.length; i++) out.push({ kind: "working", id: "w:" + w[i].id, agent: w[i] })
     if (timer.active) out.push({ kind: "timer", id: "timer" })
-    if (musicPlaying) out.push({ kind: "music", id: "music" })
+    if (player) out.push({ kind: "music", id: "music" })
     if (showHeadset && headset) out.push({ kind: "headset", id: "headset" })
-    return out
+    var order = preferred ? Model.ordered(activityOrder, [preferred]) : activityOrder
+    return out.filter(function(a) { return a.kind === "attention" || root.disabledKinds.indexOf(a.kind) < 0 })
+      .sort(function(a,b) { return order.indexOf(a.kind) - order.indexOf(b.kind) })
   }
   // Headset and working agents stay outside the main island as bubbles so the
   // compact pill keeps the clock and active indicator icons uncluttered.
@@ -351,7 +436,7 @@ Item {
       if (activities[i].kind !== "headset" && activities[i].kind !== "working") return activities[i]
     return { kind: "idle", id: "idle" }
   }
-  readonly property var secondary: activities.filter(function(a) { return a.id !== root.primary.id })
+  readonly property var secondary: activities.filter(function(a) { return a.id !== root.primary.id && !(root.primary.kind === "attention" && a.kind === "music") })
   readonly property var leftActivity: {
     for (var i = 0; i < secondary.length; i++) if (secondary[i].kind === "working") return secondary[i]
     return secondary.length > 1 ? secondary[1] : null
@@ -375,6 +460,32 @@ Item {
   // ------------------------------------------------------------ state
 
   property bool expanded: false
+  property bool preview: false
+  property var shelf: []
+  property string selectedServer: ""
+  property string preferred: ""
+  property string lastPage: "home"
+  readonly property bool sharing: opt("hideShared",true) && privacy.use.screen.length > 0
+  onSharingChanged: if (sharing) { preview = false; alertOpen = false; peekData = null; collapse() }
+  readonly property bool shelfOpen: expanded && page === "shelf"
+  function dropFiles(data) {
+    var files = Model.localFiles(data)
+    if (!files.length) return false
+    var next = shelf.slice()
+    for (var i = 0; i < files.length; i++) {
+      var old = next.indexOf(files[i])
+      if (old >= 0) next.splice(old, 1)
+      next.unshift(files[i])
+    }
+    shelf = next.slice(0, 24)
+    if (!shelfOpen) expand("shelf")
+    return true
+  }
+  Timer { id: preferTimer; interval: 30000; onTriggered: root.preferred = "" }
+  Timer {
+    id: hoverTimer; interval: 420
+    onTriggered: if (root.mode === "compact" && bodyHover.hovered && root.primary.kind !== "music" && !root.sharing && !root.fullscreen && root.opt("hover",true)) root.preview = true
+  }
   property string page: "home"
   property var alertData: null
   property bool alertOpen: false
@@ -384,10 +495,49 @@ Item {
   readonly property string mode: (alertData && alertOpen) ? "alert"
     : expanded ? "expanded"
     : peekData ? "peek"
+    : preview ? "preview"
     : "compact"
 
   // Older names still work (IPC, keybindings): agents -> ai, music -> media.
-  readonly property var pages: ["home", "calendar", "ai", "media", "servers", "prayer", "weather", "timer", "plugins"]
+  readonly property var pages: ["more", "history", "settings", "home", "calendar", "ai", "media", "servers", "prayer", "weather", "timer", "plugins", "shelf"]
+  readonly property var tabOrder: Model.ordered(pages.slice(3).concat(["history", "settings"]), layout.tabOrder || opt("tabOrder", []))
+  readonly property var activityOrder: Model.ordered(["event","working","timer","music","headset"], opt("priority", []))
+  property var changes: ({})
+  property bool saveFailed: false
+  function setOption(key, value) {
+    var patch = Object.assign({}, changes)
+    patch[key] = value
+    changes = patch
+    persist.restart()
+  }
+  function resetOptions() {
+    changes = {
+      compactWidth: 210, compactHeight: 0, radius: 24,
+      motion: 1, bounce: 0.65, volume: 0.8,
+      tone: "auto", screen: "", hover: true, remember: true,
+      sound: true, quietFullscreen: true, hideShared: true, dedupe: true, focusQuiet: true,
+      clipboard: false, priority: [], tabOrder: [], disabled: [], layouts: ({})
+    }
+    persist.restart()
+  }
+  Timer {
+    id: persist
+    interval: 350
+    onTriggered: {
+      if (writer.running) { restart(); return }
+      writer.command = [root.pluginDir + "/bin/island-setup", "preferences", JSON.stringify(root.changes)]
+      writer.running = true
+    }
+  }
+  Process {
+    id: writer
+    onExited: function(code) {
+      root.saveFailed = code !== 0
+      if (code !== 0) return
+      configFile.reread()
+      if (!persist.running) root.changes = ({})
+    }
+  }
   function pageId(name) {
     var n = String(name || "")
     if (n === "agents") return "ai"
@@ -396,16 +546,26 @@ Item {
   }
 
   function expand(which) {
-    page = pageId(which) || defaultPage()
+    var destination = pageId(which) || defaultPage()
+    if (destination === "media" && mode === "compact" && primary.kind === "music" && player && player.trackArtUrl && motionTime(285) > 0)
+      fly.restart()
+    preview = false
+    page = destination
     expanded = true
     peekData = null
     status.refresh()
     if (page === "plugins") pluginSvc.refresh()
   }
 
-  onPageChanged: if (expanded && page === "plugins") pluginSvc.refresh()
+  onPageChanged: {
+    if (expanded && page === "plugins") pluginSvc.refresh()
+    if (page !== "more" && page !== "settings" && page !== "history") lastPage = page
+    preferred = ({media:"music",timer:"timer",calendar:"event"})[page] || ""
+    preferTimer.restart()
+  }
 
   function collapse() {
+    preview = false
     expanded = false
     typing = false
     if (alertData && alertData.level === "server") alertOpen = false
@@ -413,25 +573,57 @@ Item {
 
   function defaultPage() {
     if (agents.attentionAgent) return "ai"
-    return "home"
+    return opt("remember",true) ? lastPage : "home"
   }
 
   // Close the card. A question Claude is waiting on goes back to Claude's
   // own picker at once (it would otherwise sit there until the hook gives up);
   // a permission request needs nothing: its terminal prompt is live already.
   function dismissAlert() {
+    if (!alertData) return
     releaseQuestion()
-    alertData = null
-    alertOpen = false
+    advanceAlert(false)
   }
 
   function releaseQuestion() {
     var req = alertRequest
-    if (req && req.kind === "question") agents.answer(req, "answer", [])
+    if (req && req.kind === "question" && !req.runtime) agents.answer(req, "answer", [])
   }
 
   // The permission request behind the current alert, while it can be answered.
-  readonly property var alertRequest: alertData && alertData.key ? agents.requestFor(alertData.key) : null
+  readonly property var alertRequest: {
+    if (!alertData || !alertData.key) return null
+    if (!alertData.runtimeId) return agents.requestFor(alertData.key)
+    var run = agents.t3 && agents.t3.runs.find(function(r) { return r.requestId === root.alertData.runtimeId })
+    if (!run || !run.waiting || run.requestLevel !== "input" || !run.questions.length) return null
+    return { id: run.requestId, runtime: true, kind: "question", questions: run.questions,
+             canAlways: false, verb: "", target: "", detail: "", always: "" }
+  }
+  property string failedReply: ""
+  Process {
+    id: t3Reply
+    property string requestId
+    property string payload
+    command: [root.pluginDir + "/bin/island-t3", "answer"]
+    stdinEnabled: true
+    onStarted: { write(payload); payload = ""; stdinEnabled = false }
+    onExited: function(code) {
+      if (!root.alertData || root.alertData.runtimeId !== requestId) return
+      if (code) root.failedReply = requestId
+      else root.advanceAlert(false)
+    }
+  }
+  readonly property bool sendingReply: t3Reply.running
+  readonly property bool inT3: !!ToplevelManager.activeToplevel && /t3[ .-]?code/i.test(ToplevelManager.activeToplevel.appId)
+  function deferInput(d) { return d && d.host === "t3" && d.level === "input" && inT3 }
+  function showPendingQuestion() {
+    if (!alertData || alertData.level !== "input" || deferInput(alertData) || !autoOpen || quiet || typing || alertOpen) return
+    expanded = false
+    peekData = null
+    alertOpen = true
+  }
+  onInT3Changed: if (!inT3) Qt.callLater(root.showPendingQuestion)
+  onTypingChanged: if (!typing) Qt.callLater(root.showPendingQuestion)
 
   // Safety for answering: nothing counts in the first moments after a card
   // (re)appears, so a click or key aimed at something else can't land on it;
@@ -444,8 +636,13 @@ Item {
     var id = alertRequest ? alertRequest.id : ""
     if (id !== shownRequestId) { shownRequestId = id; shownAt = Date.now(); cardTouched = false }
   }
-  onModeChanged: if (mode === "alert") { shownAt = Date.now(); cardTouched = false }
+  onModeChanged: {
+    if (mode !== "preview" && mode !== "compact") preview = false
+    if (mode === "alert") { shownAt = Date.now(); cardTouched = false }
+    if (mode === "compact") Qt.callLater(root.pump)
+  }
   function answerable(id) {
+    if (sharing && !alertOpen) return false
     var req = alertRequest
     return !!req && (!id || req.id === id) && Date.now() - shownAt > 600
   }
@@ -456,8 +653,7 @@ Item {
     if (req.kind === "question") return false
     if (behavior === "always" && !req.canAlways) behavior = "allow"
     agents.answer(req, behavior)
-    alertData = null
-    alertOpen = false
+    advanceAlert(false)
     return true
   }
 
@@ -466,9 +662,17 @@ Item {
     if (!answerable(id)) return false
     var req = alertRequest
     if (req.kind !== "question") return false
+    if (req.runtime) {
+      if (t3Reply.running) return false
+      failedReply = ""
+      t3Reply.requestId = req.id
+      t3Reply.payload = JSON.stringify({id:req.id, picks:picks})
+      t3Reply.stdinEnabled = true
+      t3Reply.running = true
+      return true
+    }
     agents.answer(req, "answer", picks)
-    alertData = null
-    alertOpen = false
+    advanceAlert(false)
     return true
   }
 
@@ -483,7 +687,7 @@ Item {
   // Hand a question or permission back to the agent's own prompt.
   function passAlert() {
     var req = alertRequest
-    if (req) agents.answer(req, "answer", [])
+    if (req && req.kind !== "question") agents.answer(req, "answer", [])
     goToAlert()
   }
 
@@ -510,7 +714,7 @@ Item {
     // Where it runs, kept on the card: the session may be gone by the click.
     var at = agents.findSession(ev.key) || {}
     return {
-      key: ev.key, agent: ev.agent, host: ev.host, level: ev.level,
+      key: ev.key, agent: ev.agent, host: ev.host, level: ev.level, runtimeId: ev.runtimeId || "",
       pid: at.pid || 0, hostPid: at.hostPid || 0, tmuxPane: at.tmuxPane || "",
       name: meta.name, color: meta.color, icon: meta.icon,
       under: ev.remote ? (under ? under + "  ·  " : "") + ev.server : under,
@@ -526,19 +730,18 @@ Item {
       var d = root.describe(ev)
       if (Model.isStrong(ev.level)) {
         if (ev.quiet) return
-        // A newer alert replaces the card: a question on it goes back to Claude.
-        if (root.alertData && root.alertData.key !== d.key) root.releaseQuestion()
-        root.alertData = d
-        // Never jump in while you're typing in the island: it glows instead,
-        // and a click on the island opens the card.
-        root.alertOpen = (root.autoOpen || root.alertOpen) && !root.typing
-        root.expanded = false
-        root.peekData = null
+        root.queueAlert(d)
         if (!ev.restore) {
           root.ring("attention")
           root.nudge()
         }
       } else if (ev.level === "done" && root.peekOnDone) {
+        if (!agents.workingAgents.length && !agents.attentionAgent) {
+          d.titleKey = "agent.allDone"
+          d.color = root.good
+          d.ring = 1
+          d.side = "\u{F012C}"
+        }
         if (root.alertData && root.alertData.key === ev.key) root.dismissAlert()
         root.showPeek(d)
         if (root.soundOnDone) root.ring("done")
@@ -549,11 +752,14 @@ Item {
     // Also on every process scan / T3 update: an agent that died (or a T3
     // run that ended) takes its card with it, even if its state file doesn't.
     function onSessionsChanged() { root.settleAlert() }
+    function onT3Changed() { root.settleAlert() }
   }
 
   function settleAlert() {
+    if (pending.length) pending = pending.filter(validAlert)
     var a = alertData
     if (!a || a.level === "server" || !a.key) return
+    if (a.runtimeId) { if (!validAlert(a)) advanceAlert(false); return }
     var s = agents.sessionByKey(a.key) || agents.findSession(a.key)
     if (!s) { dismissAlert(); return }
     if (a.level !== "error" && s.pid && !s.remote) {
@@ -571,36 +777,108 @@ Item {
     target: vps
     function onChanged(server, problem, sample) {
       if (problem) {
-        root.alertData = {
-          level: "server", key: "", host: "", agent: "",
-          name: server.name, color: root.bad, icon: "", under: "",
+        // A notification like the others: click it to open the server page.
+        root.showPeek({ level: "server", name: server.name, color: root.bad, icon: "", under: "",
+          glyph: "\u{F048B}", side: "",
           titleKey: "server." + problem,
           message: problem === "unreachable" ? (sample.error || "")
             : problem === "disk" && sample.disk ? tr("server.diskDetail").arg(Math.round(sample.diskPercent)).arg(Model.formatKb(sample.disk.size - sample.disk.used))
             : problem === "memory" ? tr("server.memDetail").arg(Math.round(sample.memPercent)).arg(Model.formatKb(sample.memTotal - sample.memUsed))
             : problem === "cpu" ? tr("server.cpuDetail").arg(Math.round(sample.cpu)).arg(sample.load[0].toFixed(2)) : "",
-          project: server.host, at: Date.now()
-        }
-        root.alertOpen = root.autoOpen
+          project: server.host, page: "servers", key: "", host: "", at: Date.now() })
         root.ring("server")
         root.nudge()
       } else {
-        if (root.alertData && root.alertData.level === "server") root.dismissAlert()
         root.showPeek({ level: "recovered", name: server.name, color: root.good, icon: "", under: "",
           titleKey: "server.recovered", message: "", project: server.host, key: "", host: "" })
       }
     }
   }
 
-  function showPeek(d) {
-    peekData = d
-    peekTimer.restart()
+  readonly property var history: Array.isArray(opt("history", [])) ? opt("history", []) : []
+  property var pending: []
+  property var banners: []
+  readonly property bool quiet: sharing || (fullscreen && opt("quietFullscreen", true)) || (opt("focusQuiet", true) && timer.phase === "focus" && timer.running)
+  function bannerTitle(d) {
+    if (!d.titleKey) return d.title || d.name || ""
+    var pattern = tr(d.titleKey)
+    return pattern.indexOf("%1") >= 0 ? pattern.arg(d.name || "") : pattern
   }
-
+  function remember(d) {
+    if (d.transient || sharing) return
+    // Keep short summaries only. Never retain command bodies or replies.
+    var next = [{ at: d.at, title: bannerTitle(d),
+      page: d.page || (d.agent ? "ai" : ["track","bt","btlow"].indexOf(d.level) >= 0 ? "media" : "home"),
+      key: d.key || "", color: String(d.color || accent) }].concat(history).slice(0, 40)
+    setOption("history", next)
+  }
+  function clearHistory() {
+    setOption("history", [])
+  }
+  function queueAlert(d) {
+    d.group = d.key
+    d.priority = d.level === "error" ? 2 : 3
+    remember(d)
+    if (alertData && (!d.key || alertData.key !== d.key)) {
+      pending = Model.enqueue(pending, d, 100)
+      return
+    }
+    alertData = d
+    alertOpen = (autoOpen || alertOpen) && !typing && !quiet && !deferInput(d)
+    if (alertOpen) { expanded = false; peekData = null }
+  }
+  function validAlert(d) {
+    if (d.runtimeId) return !!agents.t3 && agents.t3.runs.some(function(r) {
+      return r.status === "running" && r.waiting && r.requestId === d.runtimeId
+    })
+    if (!d.key) return true
+    var s = agents.sessionByKey(d.key) || agents.findSession(d.key)
+    return !!s && (d.level === "error" ? s.state !== "working" : s.state === "waiting")
+  }
+  function advanceAlert(rotate) {
+    var list = pending.filter(validAlert)
+    if (rotate && !list.length) { pending = []; return }
+    if (rotate && alertData) list.push(alertData)
+    alertData = list.shift() || null
+    pending = list
+    alertOpen = !!alertData && !quiet && !typing && (alertOpen || (autoOpen && !deferInput(alertData)))
+    cardTouched = false
+    shownAt = Date.now()
+  }
+  function showPeek(d) {
+    var category = ({ track: "music", bt: "headset", btlow: "headset" })[d.level] || d.level
+    if (disabledKinds.indexOf(category) >= 0) return
+    if (opt("dedupe",true) && d.level === "track" && Date.now() - lastTrackPeek < 1200) return
+    if (d.level === "track") lastTrackPeek = Date.now()
+    d.at = Date.now()
+    d.priority = ["timer","event","server","battery-low","prayer"].indexOf(d.level) >= 0 ? 2 : d.transient ? 0 : 1
+    remember(d)
+    if (quiet || expanded || (alertOpen && d.transient)) return
+    if (peekData && !peekData.transient && d.transient) return
+    if (peekData && d.priority > peekData.priority && peekData.transient) peekData = null
+    if (peekData && peekData.group && peekData.group === d.group) {
+      peekData = d
+      peekTimer.restart()
+    } else {
+      banners = Model.enqueue(banners, d, 12)
+      pump()
+    }
+  }
+  function pump() {
+    if (expanded || alertOpen || quiet || peekData) return
+    var list = banners.filter(function(d) { return Date.now() - d.at < 30000 })
+    peekData = list.shift() || null
+    banners = list
+    if (peekData) peekTimer.restart()
+  }
+  onQuietChanged: {
+    if (quiet) { peekData = null; banners = []; alertOpen = false }
+    else if (alertData && autoOpen && !typing && !expanded && !deferInput(alertData)) alertOpen = true
+  }
   Timer {
     id: peekTimer
-    interval: 5500
-    onTriggered: if (!bodyHover.hovered) root.peekData = null; else restart()
+    interval: root.peekData && root.peekData.transient ? 1450 : 5500
+    onTriggered: if (!bodyHover.hovered || root.peekData && root.peekData.transient) root.peekData = null; else restart()
   }
 
   // ------------------------------------------------------------ bar center
@@ -641,7 +919,9 @@ Item {
 
   property real lastSound: 0
   function ring(kind) {
-    if (!soundOn) return
+    if (!soundOn || quiet) return
+    var choice = opt("tone", "auto")
+    if (["done","attention","server"].indexOf(choice) >= 0) kind = choice
     var t = Date.now()
     if (t - lastSound < 1200) return
     lastSound = t
@@ -653,7 +933,7 @@ Item {
   ShellIpc {
     target: "island"
     function toggle(): string {
-      if (root.mode === "compact" || root.mode === "peek") root.expand("")
+      if (root.mode === "compact" || root.mode === "peek" || root.preview) root.expand("")
       else { root.collapse(); root.dismissAlert() }
       return "ok"
     }
@@ -712,8 +992,10 @@ Item {
     }
     function state(): string {
       return JSON.stringify({ mode: root.mode, page: root.page, agents: agents.agents.length,
-        attention: !!agents.attentionAgent, servers: root.servers.length, health: vps.worstHealth })
+        media: !root.player ? "none" : root.musicPlaying ? "playing" : "paused", primary: root.primary.kind, queued: root.pending.length, history: root.history.length, attention: !!agents.attentionAgent, servers: root.servers.length, health: vps.worstHealth })
     }
+    function progress(kind: string, id: string, percent: string): string { return activity.report(kind, id, Number(percent)) }
+    function nextAlert(): string { root.advanceAlert(true); return "ok" }
     function ping(): string { return "ok" }
   }
 
@@ -734,7 +1016,7 @@ Item {
   }
   readonly property int barHeight: {
     var forced = Number(opt("compactHeight", 0))
-    if (forced > 0) return Math.round(forced)
+    if (forced > 0) return Math.max(22, Math.min(80, Math.round(forced)))
     var o = targetMonitor && targetMonitor.lastIpcObject
     var top = o && o.reserved ? Number(o.reserved[1]) : 0
     return top > 12 && top < 80 ? top : 26
@@ -758,14 +1040,20 @@ Item {
 
   readonly property real targetWidth: mode === "expanded" ? Style.space(468)
     : mode === "alert" ? Style.space(420)
+    : mode === "preview" ? Style.space(322)
     : mode === "peek" ? Style.space(360)
     : compactWidth + (hoverGrow ? Style.space(12) : 0)
   property bool hoverGrow: false
   readonly property real targetHeight: mode === "expanded" ? expandedView.implicitHeight
     : mode === "alert" ? alertView.implicitHeight
+    : mode === "preview" ? Style.space(78)
     : mode === "peek" ? peekView.implicitHeight
     : compactHeight
-  readonly property real targetRadius: mode === "compact" ? compactHeight / 2 : Style.space(24)
+  readonly property bool displayed: win.visible
+  readonly property bool movingCover: fly.running && page === "media"
+  readonly property real bounce: Model.num(opt("bounce", 0.65), 0, 1.6, 0.65)
+  function motionTime(ms) { return Style.duration(Math.round(ms * Model.num(opt("motion", 1), 0, 2, 1))) }
+  readonly property real targetRadius: Math.min(targetHeight / 2, Style.space(Model.num(opt("radius", 24), 4, 40, 24)))
 
   // A little push when something arrives, so the eye goes there.
   function nudge() { Qt.callLater(function() { if (root.mode === "compact") nudgeAnim.restart() }) }
@@ -796,8 +1084,8 @@ Item {
     HyprlandFocusGrab {
       id: grab
       windows: [win]
-      active: root.mode === "expanded" && win.visible
-      onCleared: if (root.mode === "expanded") root.collapse()
+      active: root.mode === "expanded" && !root.shelfOpen && win.visible
+      onCleared: if (root.mode === "expanded" && !root.shelfOpen) root.collapse()
     }
 
     // Only the island takes the pointer; the rest of the strip is click-through.
@@ -807,16 +1095,16 @@ Item {
       Region { item: leftBubble.visible ? leftBubble : null; intersection: Intersection.Combine }
     }
 
-    Shortcut { sequence: "Y"; enabled: root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("allow", root.shownRequestId) }
-    Shortcut { sequence: "A"; enabled: root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("always", root.shownRequestId) }
-    Shortcut { sequence: "N"; enabled: root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("deny", root.shownRequestId) }
-    Shortcut { sequence: "T"; enabled: root.mode === "alert"; onActivated: root.goToAlert() }
+    Shortcut { sequence: "Y"; enabled: !alertView.editing && root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("allow", root.shownRequestId) }
+    Shortcut { sequence: "A"; enabled: !alertView.editing && root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("always", root.shownRequestId) }
+    Shortcut { sequence: "N"; enabled: !alertView.editing && root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind !== "question"; onActivated: root.answerAlert("deny", root.shownRequestId) }
+    Shortcut { sequence: "T"; enabled: root.mode === "alert" && !alertView.editing; onActivated: root.goToAlert() }
     Repeater {
       model: 6
       Item {
         Shortcut {
           sequence: String(index + 1)
-          enabled: root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind === "question"
+          enabled: !alertView.editing && root.mode === "alert" && root.cardTouched && !!root.alertRequest && root.alertRequest.kind === "question"
           onActivated: root.pickOption(index)
         }
       }
@@ -872,19 +1160,20 @@ Item {
       Item {
         id: glow
         anchors.fill: parent
-        readonly property bool on: root.mode === "alert"
+        readonly property bool music: root.mode === "expanded" && root.page === "media" && !!root.player
+        readonly property bool on: music || root.mode === "alert"
           || (root.mode === "compact" && !!agents.attentionAgent)
         // Amber while something waits on you, red for a failure or a server.
-        readonly property color tint: root.mode === "alert" && root.alertData
+        readonly property color tint: music ? root.artColor : root.mode === "alert" && root.alertData
           && (root.alertData.level === "error" || root.alertData.level === "server") ? root.bad : root.warn
         visible: on
         opacity: 0.7
 
         SequentialAnimation on opacity {
-          running: glow.on && Style.duration(100) > 0
+          running: win.visible && glow.on && !glow.music && Style.duration(100) > 0
           loops: Animation.Infinite
-          NumberAnimation { from: 0.25; to: 1; duration: 900; easing.type: Easing.InOutSine }
-          NumberAnimation { from: 1; to: 0.25; duration: 900; easing.type: Easing.InOutSine }
+          OpacityAnimator { from: 0.25; to: 1; duration: 900; easing.type: Easing.InOutSine }
+          OpacityAnimator { from: 1; to: 0.25; duration: 900; easing.type: Easing.InOutSine }
         }
 
         Repeater {
@@ -893,7 +1182,7 @@ Item {
             anchors.fill: parent
             bodyX: body.x; bodyWidth: body.width; bodyHeight: body.height
             radius: body.radius; ear: body.ear
-            stroke: Qt.rgba(glow.tint.r, glow.tint.g, glow.tint.b, modelData.a)
+            stroke: Qt.rgba(glow.tint.r, glow.tint.g, glow.tint.b, modelData.a * (glow.music ? 0.42 : 1))
             strokeWidth: modelData.w
           }
         }
@@ -939,10 +1228,10 @@ Item {
 
         readonly property bool growing: root.mode !== "compact"
         Behavior on width {
-          NumberAnimation { duration: Style.duration(body.growing ? 260 : 190); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+          NumberAnimation { duration: root.motionTime(body.growing ? 285 : 205); easing.type: Easing.OutBack; easing.overshoot: root.bounce }
         }
         Behavior on height {
-          NumberAnimation { duration: Style.duration(body.growing ? 260 : 190); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+          NumberAnimation { duration: root.motionTime(body.growing ? 285 : 205); easing.type: Easing.OutBack; easing.overshoot: root.bounce }
         }
         Behavior on radius {
           NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic }
@@ -951,8 +1240,10 @@ Item {
         HoverHandler {
           id: bodyHover
           onHoveredChanged: {
-            root.hoverGrow = hovered && root.mode === "compact"
-            if (hovered) collapseTimer.stop()
+            var skipHover = root.primary.kind === "music"
+            root.hoverGrow = hovered && root.mode === "compact" && !skipHover
+            if (hovered) { collapseTimer.stop(); if (root.mode === "compact" && !skipHover) hoverTimer.restart() }
+            else if (root.preview) root.preview = false
             else if (root.mode === "expanded" && !root.typing) collapseTimer.restart()
           }
         }
@@ -960,13 +1251,13 @@ Item {
         Timer {
           id: collapseTimer
           interval: root.collapseDelay
-          onTriggered: if (!bodyHover.hovered && !root.typing) root.collapse()
+          onTriggered: if (!bodyHover.hovered && !root.typing && !root.shelfOpen && !fileDrop.containsDrag) root.collapse()
         }
 
         // Clicks on the closed island (views put their own buttons above).
         MouseArea {
           anchors.fill: parent
-          enabled: root.mode === "compact" || root.mode === "peek"
+          enabled: root.mode === "compact" || root.mode === "peek" || root.mode === "preview"
           acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
           cursorShape: Qt.PointingHandCursor
           onClicked: function(e) {
@@ -985,24 +1276,64 @@ Item {
                 Quickshell.execDetached(["bash", root.pluginDir + "/bin/island-focus", "terminal", "0", String(pd.appPid)])
                 return
               }
+              if (pd.level === "server" || pd.level === "recovered") root.selectedServer = pd.project || ""
               if (pd.page) { root.expand(pd.page); return }
               if (pd.level === "done" || pd.level === "error") { agents.focusSession(agents.findSession(pd.key) || { host: pd.host }); return }
               var pages = { timer: "timer", bt: "media", btlow: "media", track: "media", recovered: "servers", bar: "plugins" }
               if (pages[pd.level]) { root.expand(pages[pd.level]); return }
               if (String(pd.level).indexOf("battery") === 0) return   // nothing to open; the click just closes it
             }
-            if (root.alertData && !root.alertOpen) { root.alertOpen = true; return }
+            if (root.alertData && !root.alertOpen && !root.sharing) { root.alertOpen = true; return }
+            // Looking at a meeting pill: take it away and open the calendar on it.
+            if (root.primary.kind === "event") { root.dismissedMeeting = root.meetingKey(root.primary.event); root.expand("calendar"); return }
+            if (root.primary.kind === "music") { root.expand("media"); return }
             root.expand(agents.attentionAgent ? "ai" : "")
           }
           onWheel: function(w) {
             // Only while something plays: scrolling over the bar shouldn't
             // change the volume by accident.
-            if (!root.musicPlaying || !root.player || !root.player.volumeSupported) return
-            var v = root.player.volume + (w.angleDelta.y > 0 ? 0.05 : -0.05)
-            root.player.volume = Math.max(0, Math.min(1, v))
+            if (root.primary.kind === "music") root.adjustVolume(w.angleDelta.y > 0 ? 0.05 : -0.05)
           }
         }
 
+        DragHandler {
+          target: null
+          enabled: root.mode === "compact" || root.mode === "peek" || root.mode === "preview"
+          property point travel
+          onActiveTranslationChanged: if (active) travel = activeTranslation
+          onActiveChanged: {
+            if (active) { travel = Qt.point(0,0); return }
+            if (travel.y > Style.space(32)) root.expand(root.primary.kind === "music" ? "media" : "home")
+            else if (travel.x > Style.space(44)) root.expand("history")
+            else if (travel.x < -Style.space(44) || travel.y < -Style.space(24)) root.peekData = null
+          }
+        }
+        FileDrop {
+          id: fileDrop
+          anchors.fill: parent
+          z: 100
+          enabled: !root.alertOpen && (!root.sharing || root.shelfOpen)
+          addFiles: function(data) { return root.dropFiles(data) }
+          Rectangle {
+            anchors.fill: parent
+            radius: Math.min(height / 2, Style.space(24))
+            visible: fileDrop.containsDrag
+            color: "#cc101012"
+            border.color: root.accent
+            border.width: 2
+            PlainText {
+              anchors.centerIn: parent
+              text: parent.width < Style.space(140) ? "+" : root.tr("shelf.drop")
+              font.bold: true
+            }
+          }
+        }
+        PreviewView {
+          island: root
+          width: Style.space(322); height: Style.space(78)
+          anchors.horizontalCenter: parent.horizontalCenter
+          visible: root.mode === "preview"
+        }
         CompactView {
           id: compactView
           island: root
@@ -1036,6 +1367,33 @@ Item {
           width: Style.space(468)
           anchors.horizontalCenter: parent.horizontalCenter
           shown: root.mode === "expanded"
+        }
+        // Interpolate in body coordinates so the cover follows the moving notch.
+        Artwork {
+          id: flyingArt
+          color: "transparent"
+          radius: Style.space(4 + 10 * progress)
+          visible: root.movingCover && root.mode === "expanded"
+          property real progress: 0
+          readonly property real startSize: compactView.iconSize * (root.musicPlaying ? 1 : 0.86)
+          readonly property real endSize: Style.space(96) * (root.musicPlaying ? 1 : 0.88)
+          width: startSize + (endSize - startSize) * progress
+          height: width
+          x: (1 - progress) * (compactView.x + compactView.pad + compactView.iconSize * 0.65)
+            + progress * (expandedView.x + expandedView.pad + Style.space(60)) - width / 2
+          y: (1 - progress) * root.compactHeight / 2
+            + progress * (root.compactHeight + Style.space(100)) - height / 2
+          Image {
+            anchors.fill: parent
+            source: flyingArt.visible && root.player ? root.player.trackArtUrl : ""
+            sourceSize.width: 240; sourceSize.height: 240
+            fillMode: Image.PreserveAspectCrop
+          }
+          NumberAnimation on progress {
+            id: fly
+            running: false
+            from: 0; to: 1; duration: root.motionTime(285); easing.type: Easing.OutCubic
+          }
         }
       }
     }

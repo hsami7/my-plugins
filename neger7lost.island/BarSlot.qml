@@ -13,7 +13,9 @@ BarWidget {
   WatchedFile { id: configFile; path: Quickshell.env("HOME") + "/.config/omarchy/neger7lost-island.json" }
   readonly property var cfg: Model.parseJson(configFile.text) || ({})
   // the island, plus room for a bubble on each side
-  readonly property int span: Style.space(Model.num(cfg.compactWidth, 120, 420, 210)) + 2 * (barSize + Style.space(8))
+  readonly property string displayId: Screen.name
+  readonly property var layout: cfg.layouts && cfg.layouts[displayId] || {}
+  readonly property int span: Style.space(Model.num(layout.compactWidth || cfg.compactWidth, 120, 420, 210)) + 2 * (Math.max(barSize, Model.num(cfg.compactHeight, 0, 80, 0)) + Style.space(10))
 
   implicitWidth: vertical ? barSize : span
   implicitHeight: vertical ? span : barSize

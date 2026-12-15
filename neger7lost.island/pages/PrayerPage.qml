@@ -15,7 +15,7 @@ Item {
   readonly property var nextP: today.nextPrayer
   readonly property real now: island.clock.getTime()
 
-  implicitHeight: Style.space(214)
+  implicitHeight: Style.space(p && p.ok ? 214 : 56)
 
   function until(ms) {
     var m = Math.max(0, Math.round((ms - now) / 60000))
@@ -27,7 +27,7 @@ Item {
   PlainText {
     visible: !root.p || !root.p.ok
     anchors.centerIn: parent
-    text: root.island.tr("prayer.loading")
+    text: root.island.tr(root.today.prayerOn ? "prayer.loading" : "prayer.off")
     color: root.island.subtle
   }
 

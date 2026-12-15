@@ -5,6 +5,35 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 node "$here/tests/model.test.js"
 node "$here/tests/plugin.test.mjs"
 python3 -I "$here/tests/calendar_test.py"
+python3 -I "$here/tests/t3_test.py"
+python3 -I "$here/tests/phone_test.py"
+
+# Shelf clipboard integration with no live clipboard or device.
+(
+  mock=$(mktemp -d)
+  trap 'rm -rf "$mock"' EXIT
+  export HOME="$mock" PATH="$mock:$PATH"
+  "$here/bin/island-setup" vps-rename local "Desk Laptop" >/dev/null
+  [[ $(jq -r .laptopName "$HOME/.config/omarchy/neger7lost-island.json") == "Desk Laptop" ]]
+  cat >"$mock/wl-paste" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  --list-types) echo "${TYPES:-text/uri-list}" ;;
+  "--no-newline --type text/uri-list") echo "file:///tmp/sample" ;;
+  "--no-newline --type text") printf 'test message' ;;
+  *) exit 1 ;;
+esac
+MOCK
+  cat >"$mock/localsend-cli" <<'MOCK'
+#!/bin/bash
+[[ $# == 5 && $1 == send && $2 == --to && $3 == "My Phone" && $4 == --text && $5 == - && $(cat) == "test message" ]]
+MOCK
+  chmod +x "$mock/wl-paste" "$mock/localsend-cli"
+  [[ $("$here/bin/island-clipboard" files) == file:///tmp/sample ]]
+  if TYPES=text/plain "$here/bin/island-clipboard" files; then exit 1; fi
+  "$here/bin/island-clipboard" send "My Phone"
+)
+echo "ok - laptop rename and shelf clipboard"
 
 # ---- sign-in helper: bad input is refused, the file is private, secrets are never printed
 oh=$(mktemp -d)
@@ -137,7 +166,7 @@ wait "$waiter"
 
 # Codex inside T3 Code: T3 answers, the island never waits.
 echo '{"session_id":"s3","tool_name":"Bash","tool_input":{"command":"ls"}}' | ISLAND_TEST_HOST=t3 timeout 3 "$hook" codex PermissionRequest
-[[ $(jq -r '.sessions["codex:s3"].request // "none"' "$state") == none ]]
+jq -e '(.sessions["codex:s3"] == null) and ([.events[] | select(.key == "codex:s3")] | length == 0)' "$state" >/dev/null
 
 # Island gone while waiting: step aside so the terminal prompt decides.
 echo '{"session_id":"s4","tool_name":"Bash","tool_input":{"command":"ls"}}' | ISLAND_TEST_HOST=terminal "$hook" claude PermissionRequest >"$out" &
@@ -161,6 +190,14 @@ wait "$waiter"
 [[ $(jq -r '.hookSpecificOutput.updatedInput.answers["Which framework?"]' "$out") == Vue ]]
 [[ $(jq -r '.hookSpecificOutput.updatedInput.answers["Extras?"]' "$out") == "Tests, CI" ]]
 [[ $(jq -r '.hookSpecificOutput.updatedInput.questions | length' "$out") == 2 ]]
+# Custom answers use the same bounded question flow as button choices.
+touch "$dir/alive"
+ISLAND_TEST_HOST=t3 "$hook" claude AskQuestion <"$out.q" >"$out" &
+waiter=$!
+for _ in $(seq 50); do id3=$(jq -r '.sessions["claude:s5"].request.id // empty' "$state" 2>/dev/null); [[ -n $id3 && $id3 != "$id" ]] && break; sleep 0.1; done
+printf '{"behavior":"answer","picks":["Svelte",[1]]}' > "$dir/replies/$id3"
+wait "$waiter"
+jq -e '.hookSpecificOutput.updatedInput.answers["Which framework?"] == "Svelte"' "$out" >/dev/null
 # A bad pick (two answers to a single-choice question) hands the question back.
 ISLAND_TEST_HOST=t3 "$hook" claude AskQuestion <"$out.q" >"$out" &
 waiter=$!
@@ -174,4 +211,31 @@ echo "ok - answering from the island"
 [[ $("$here/bin/island-vps" '-oProxyCommand=sh') == *'bad target'* ]]
 [[ $("$here/bin/island-vps" 'a;b@host') == *'bad target'* ]]
 echo "ok - vps target validation"
+oh="$XDG_RUNTIME_DIR/preferences"
+# Changing preferences preserves other configuration, including server entries.
+mkdir -p "$oh/.config/omarchy"
+cfg="$oh/.config/omarchy/neger7lost-island.json"
+echo '{"vps":[{"host":"local"}]}' > "$cfg"
+HOME=$oh "$here/bin/island-setup" preferences '{"motion":0.5,"disabled":["music"]}'
+jq -e '.motion == 0.5 and .vps[0].host == "local" and .disabled[0] == "music"' "$cfg" >/dev/null
+if HOME=$oh "$here/bin/island-setup" preferences '{"vps":[]}' 2>/dev/null; then exit 1; fi
+h claude '{"session_id":"usage"}' UserPromptSubmit
+h claude '{"session_id":"usage","usage":{"input_tokens":14,"output_tokens":6},"total_cost_usd":0.123}' Stop
+jq -e '.sessions["claude:usage"] | .tokens == 20 and .costUsd == 0.123 and .started > 0' "$state" >/dev/null
+mkdir -p "$oh/bin"
+printf '%s\n' '#!/bin/sh' 'echo "$*" >> "$HOME/reports"' > "$oh/bin/omarchy-shell"
+chmod +x "$oh/bin/omarchy-shell"
+HOME=$oh PATH="$oh/bin:$PATH" "$here/bin/island-run" build example true
+HOME=$oh PATH="$oh/bin:$PATH" "$here/bin/island-run" deploy example sh -c 'exit 7' && exit 1 || [[ $? == 7 ]]
+grep -q 'build example 100' "$oh/reports"
+grep -q 'deploy example -1' "$oh/reports"
+echo "ok - preferences, usage and job reporting"
+jq -e '.daily.tokens == 20 and .daily.costUsd == 0.123 and (.sessions["claude:usage"].timeline|length)>0' "$state" >/dev/null
+mkdir -p "$oh/Music/Lyrics" "$oh/shots"
+echo '[00:02.00]Test' >"$oh/Music/Lyrics/Artist - Test.lrc"
+[[ $(HOME=$oh "$here/bin/island-lyrics" "" Artist Test) == '[00:02.00]Test' ]]
+touch "$oh/shots/example.png"
+[[ $(OMASNAP_SCREENSHOT_DIR="$oh/shots" "$here/bin/island-shot" latest) == "file://$oh/shots/example.png" ]]
+if OMASNAP_SCREENSHOT_DIR="$oh/shots" "$here/bin/island-shot" copy "file:///tmp/not-a-shot.png"; then exit 1; fi
+"$here/bin/island-vps" local | jq -e '.ok and (.top[0].pid > 0) and (.gpu >= -1)' >/dev/null
 echo "all tests passed"

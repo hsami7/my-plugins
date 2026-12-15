@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Act only on a selected image directly inside the configured screenshot directory."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+folder = Path(os.environ.get("OMASNAP_SCREENSHOT_DIR") or os.environ.get("OMARCHY_SCREENSHOT_DIR")
+              or Path.home() / "Pictures/Screenshots").expanduser().resolve()
+if not folder.is_dir():
+    sys.exit(1)
+files = [p for p in folder.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+         and not p.is_symlink() and p.is_file()]
+action = sys.argv[1]
+if action == "latest":
+    if files:
+        print(max(files, key=lambda p: p.stat().st_mtime_ns).as_uri())
+    sys.exit(0)
+path = next((p for p in files if p.as_uri() == sys.argv[2]), None)
+if not path:
+    sys.exit(1)
+if action == "copy":
+    import mimetypes
+    with path.open("rb") as f:
+        subprocess.run(["wl-copy", "--type", mimetypes.guess_type(path)[0]], stdin=f, check=True)
+elif action == "edit":
+    os.execlp("pinta", "pinta", str(path))
+elif action == "trash":
+    os.execlp("gio", "gio", "trash", str(path))
+else:
+    sys.exit(1)

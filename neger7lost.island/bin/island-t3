@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What T3 Code's agents are doing, straight from T3's own state (read-only).
 
+    island-t3 answer   recheck a pending question, send the selected response via t3 CLI
     island-t3          one JSON line: {"ok", "env", "runs": [...]}
 
 T3 Code holds its "Agents are working" sleep inhibitor for a full minute after
@@ -15,6 +16,9 @@ ended in the last 15 minutes (so the island sees the transition):
     waiting (a question / approval is open), child (a delegated sub-thread)
     and its parent thread
 """
+import hashlib
+import shutil
+import subprocess
 import json
 import os
 import re
@@ -40,6 +44,61 @@ def ms(iso):
 
 def clean(text, n):
     return re.sub(r"[\x00-\x1f\x7f]", " ", str(text or ""))[:n]
+
+
+def request_key(thread, rid):
+    # Runtime IDs share long prefixes. Never match a truncated prefix.
+    return hashlib.sha256((thread + "\0" + rid).encode()).hexdigest()
+
+
+def questions_for(con, thread, rid):
+    try:
+        row = con.execute("""
+            SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE thread_id=? AND type='user_input_request'
+            AND json_extract(payload_json,'$.requestId')=? LIMIT 1
+        """, (thread, rid)).fetchone()
+        if not row:
+            return []
+        item = json.loads(row[0])
+        questions = item.get("questions") or []
+        if item.get("responseMode") not in (None, "message") or not 1 <= len(questions) <= 4:
+            return []
+        result = []
+        for q in questions:
+            if not q.get("question") or q.get("isSecret") or q.get("secret"):
+                return []
+            opts = [{"label": clean(o["label"], 500), "description": clean(o.get("description"), 180)}
+                    for o in (q.get("options") or [])[:6]]
+            result.append({"question": clean(q["question"], 600), "header": clean(q.get("header"), 30),
+                           "options": opts, "multiSelect": q.get("multiSelect") is True})
+        return result
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def respond(runs, body):
+    run = next((r for r in runs if r["waiting"] and r["requestLevel"] == "input"
+                and r["requestId"] == body.get("id") and r["questions"]), None)
+    if not run:
+        return 1
+    picks = body.get("picks")
+    if not isinstance(picks, list) or len(picks) != len(run["questions"]):
+        return 1
+    answers = []
+    for q, pick in zip(run["questions"], picks):
+        if isinstance(pick, str) and pick.strip() and len(pick) <= 500:
+            text = pick.strip()
+        elif (isinstance(pick, list) and pick and (q["multiSelect"] or len(pick) == 1)
+              and all(type(i) is int and 0 <= i < len(q["options"]) for i in pick)):
+            text = ", ".join(q["options"][i]["label"] for i in pick)
+        else:
+            return 1
+        answers.append(text if len(picks) == 1 else q["question"] + " — " + text)
+    cli = shutil.which("t3") or os.path.join(BASE, "bin", "t3")
+    return subprocess.run([cli, "thread", "send", "--base-dir", BASE, run["thread"], "-"],
+                          input="\n".join(answers), text=True, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=20).returncode
 
 
 def main():
@@ -73,9 +132,22 @@ def main():
         parent = dict(con.execute(
             "SELECT child_thread_id, thread_id FROM orchestration_v2_projection_subagents "
             "WHERE child_thread_id IS NOT NULL").fetchall())
-        waiting = {r[0] for r in con.execute(
-            "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests "
-            "WHERE status NOT IN ('resolved', 'cancelled', 'expired', 'rejected')")}
+        # Only unresolved requests for the current turn count. A hook firing
+        # during automatic review does not mean the user has a prompt.
+        starts = {r[0]: ms(r[3]) for r in rows if r[2] == "running"}
+        waiting = {}
+        for thread, rid, kind, created in con.execute(
+                "SELECT thread_id, runtime_request_id, kind, created_at "
+                "FROM orchestration_v2_projection_runtime_requests "
+                "WHERE resolved_at IS NULL AND status NOT IN "
+                "('resolved', 'cancelled', 'canceled', 'expired', 'rejected', 'approved', 'denied', 'completed') "
+                "ORDER BY created_at"):
+            when = ms(created)
+            if thread in starts and when and when >= starts[thread] and time.time() * 1000 - when >= 1200:
+                waiting.setdefault(thread, []).append((when, rid, kind))
+        prompts = {(thread, rid): questions_for(con, thread, rid)
+                   for thread, requests in waiting.items() for _, rid, kind in requests
+                   if kind == "user_input" and len(requests) == 1}
         con.close()
     except sqlite3.Error as e:
         print(json.dumps({"ok": False, "error": clean(e, 120)}))
@@ -86,20 +158,28 @@ def main():
         if archived or deleted:
             continue
         child = not ID.match(str(thread))
+        request = next(iter(waiting.get(thread, [])), None)
         runs.append({
             "thread": clean(thread, 300), "child": child,
             "title": clean(title, 120), "project": clean(project, 80),
             "provider": clean(provider, 40), "status": clean(status, 20),
             "requestedAt": ms(req), "completedAt": ms(done),
-            "waiting": thread in waiting,
+            "waiting": bool(request),
+            "requestId": request_key(thread, request[1]) if request else "",
+            "questions": prompts.get((thread, request[1]), []) if request else [],
+            "requestLevel": ("permission" if "approv" in request[2] or "permission" in request[2]
+                             else "input") if request else "",
             "parent": clean(parent.get(thread, ""), 300) if child else "",
         })
+    if sys.argv[1:] == ["answer"]:
+        sys.exit(respond(runs, json.loads(sys.stdin.read(32768))))
     print(json.dumps({"ok": True, "env": env, "runs": runs}))
 
 
 if __name__ == "__main__":
     try:
         main()
+        if len(sys.argv) > 1: sys.exit(1)
     except Exception as e:  # never a traceback on the island's stdout
         print(json.dumps({"ok": False, "error": clean(e, 120)}))
-        sys.exit(0)
+        sys.exit(1 if len(sys.argv) > 1 else 0)

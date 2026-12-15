@@ -6,7 +6,7 @@ import qs.Commons
 Text {
   textFormat: Text.PlainText
   color: "#f2f2f2"
-  font.family: Style.font.family
+  font.family: "Noto Sans"
   font.pixelSize: Style.font.body
   elide: Text.ElideRight
   // Stated, so right-to-left titles (Arabic) don't flip away from their

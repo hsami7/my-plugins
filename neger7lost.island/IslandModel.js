@@ -64,8 +64,8 @@ function parseQuestions(list) {
     var opts = []
     var raw = Array.isArray(q.options) ? q.options.slice(0, 6) : []
     for (var j = 0; j < raw.length; j++)
-      if (raw[j] && typeof raw[j] === "object") opts.push({ label: clean(raw[j].label, 60), description: clean(raw[j].description, 140) })
-    out.push({ question: clean(q.question, 240), header: clean(q.header, 20), multiSelect: q.multiSelect === true, options: opts })
+      if (raw[j] && typeof raw[j] === "object") opts.push({ label: clean(raw[j].label, 500), description: clean(raw[j].description, 140) })
+    out.push({ question: clean(q.question, 600), header: clean(q.header, 20), multiSelect: q.multiSelect === true, options: opts })
   }
   return out
 }
@@ -115,6 +115,7 @@ function parseState(text) {
   var data = parseJson(text)
   var out = { seq: 0, sessions: [], events: [] }
   if (!data) return out
+  out.daily = data.daily || {}
   out.seq = num(data.seq, 0, 1e12, 0)
   var sessions = data.sessions && typeof data.sessions === "object" ? data.sessions : {}
   var keys = Object.keys(sessions).slice(0, 60)
@@ -138,6 +139,12 @@ function parseState(text) {
       project: clean(s.project, 60) || "~",
       cwd: clean(s.cwd, 300),
       state: VALID_STATES[s.state] ? String(s.state) : "idle",
+      timeline: Array.isArray(s.timeline) ? s.timeline.slice(-8).filter(function(x) { return x && x.at && x.label }).map(function(x) {
+        return [clean(x.label,60),num(x.at,0,1e15,0)]
+      }).reverse() : [],
+      started: num(s.started, 0, 1e15, 0),
+      tokens: typeof s.tokens === "number" ? num(s.tokens, 0, 1e12, 0) : -1,
+      costUsd: typeof s.costUsd === "number" ? num(s.costUsd, 0, 1e7, 0) : -1,
       since: num(s.since, 0, 1e15, 0),
       updated: num(s.updated, 0, 1e15, 0),
       pid: num(s.pid, 0, 1e9, 0),
@@ -359,7 +366,13 @@ function settleSessions(sessions, procs, nowMs) {
   var out = sessions
   for (var i = 0; i < sessions.length; i++) {
     var s = sessions[i]
-    if (s.remote || s.synthetic || s.state !== "working") continue
+    if (s.remote || s.synthetic) continue
+    if (s.state === "waiting" && !s.request && s.host !== "t3" && s.pid && procs.pids &&
+        Object.keys(procs.pids).length && !procs.pids[String(s.pid)] && nowMs - s.updated > 10000) {
+      if (out === sessions) out = sessions.slice()
+      out[i] = Object.assign({},s,{state:"idle",attention:null})
+    }
+    if (s.state !== "working") continue
     var settle = false
     if (s.host === "t3") {
       // T3 closed (its runs are over), or T3 open with nothing running: a
@@ -402,6 +415,9 @@ function parseT3(text) {
       agent: T3_PROVIDER[String(r.provider)] || "t3code",
       status: T3_STATUS[r.status] ? String(r.status) : "completed",
       requestedAt: num(r.requestedAt, 0, 1e15, 0), completedAt: num(r.completedAt, 0, 1e15, 0),
+      requestId: clean(r.requestId, 160),
+      questions: parseQuestions(r.questions),
+      requestLevel: r.requestLevel === "permission" ? "permission" : "input",
       waiting: r.waiting === true
     })
   }
@@ -426,11 +442,12 @@ function applyT3(sessions, t3, nowMs) {
     // Named by its thread, and opened by its thread (a sub-thread's parent).
     s = Object.assign({}, s, { title: r.title || s.title || "", t3Thread: r.link })
     if (r.status === "running") {
-      if (s.state === "waiting") { out.push(s); continue }
+      if (s.state === "waiting" && (s.request || s.agent !== "codex")) { out.push(s); continue }
       out.push(Object.assign({}, s, {
         state: r.waiting ? "waiting" : "working",
         since: s.state === "working" && s.since ? s.since : r.requestedAt,
-        attention: r.waiting ? (s.attention || { seq: 0, level: "input", quiet: true, message: "", at: nowMs }) : s.attention
+        attention: r.waiting ? { seq: 0, level: r.requestLevel || "input", quiet: true, message: "", at: nowMs }
+          : s.state === "waiting" ? null : s.attention
       }))
     } else if (s.state === "working" || (s.state === "waiting" && !s.request)) {
       var failed = r.status === "failed"
@@ -455,7 +472,7 @@ function applyT3(sessions, t3, nowMs) {
       pid: 0, hostPid: 0, tmuxPane: "", synthetic: true, child: run.child,
       state: live ? (run.waiting ? "waiting" : "working") : "idle",
       since: run.requestedAt, updated: live ? nowMs : run.completedAt,
-      attention: live ? (run.waiting ? { seq: 0, level: "input", quiet: true, message: "", at: nowMs } : null)
+      attention: live ? (run.waiting ? { seq: 0, level: run.requestLevel || "input", quiet: true, message: "", at: nowMs } : null)
         : { seq: 0, level: "error", quiet: true, message: "", at: run.completedAt },
       request: null, message: "",
       t3Thread: run.link, t3Env: t3.env
@@ -521,10 +538,10 @@ function parseVps(text) {
     disks.push({ mount: clean(rawDisks[i].mount, 40), size: size, used: used, percent: Math.min(100, used / size * 100) })
   }
   var top = []
-  var rawTop = Array.isArray(d.top) ? d.top.slice(0, 5) : []
+  var rawTop = Array.isArray(d.top) ? d.top.slice(0, 8) : []
   for (var t = 0; t < rawTop.length; t++) {
     if (!rawTop[t]) continue
-    top.push({ name: clean(rawTop[t].name, 24), cpu: num(rawTop[t].cpu, 0, 10000, 0), mem: num(rawTop[t].mem, 0, 100, 0) })
+    top.push({ pid: num(rawTop[t].pid, 0, 1e9, 0), rss: num(rawTop[t].rss, 0, 1e12, 0), age: num(rawTop[t].age, 0, 1e10, 0), name: clean(rawTop[t].name, 24), cpu: num(rawTop[t].cpu, 0, 10000, 0), mem: num(rawTop[t].mem, 0, 100, 0) })
   }
   var load = Array.isArray(d.load) ? d.load : []
   var cores = num(d.cores, 1, 4096, 1)
@@ -532,6 +549,9 @@ function parseVps(text) {
   for (var r = 0; r < disks.length; r++) if (disks[r].mount === "/") root = disks[r]
   return {
     ok: true,
+    procs: clean(d.procs, 24) || "—",
+    gpu: num(d.gpu, -1, 100, -1), wifi: num(d.wifi, -1, 100, -1),
+    names: clean(d.names, 240), sshCount: num(d.sshCount, 0, 10000, 0),
     host: clean(d.host, 64), os: clean(d.os, 60), kernel: clean(d.kernel, 40),
     uptime: num(d.uptime, 0, 1e10, 0), cores: cores,
     cpu: num(d.cpu, 0, 100, 0),
@@ -785,4 +805,77 @@ function levelColor(percent, warn, crit, ok, warnColor, critColor) {
   if (percent >= crit) return critColor
   if (percent >= warn) return warnColor
   return ok
+}
+
+// Keep the last audible player selected across pauses, even with several tabs.
+function selectPlayer(players, last, paused) {
+  var active = null, fallback = null
+  for (var i = 0; i < players.length; i++) {
+    var p = players[i]
+    if (p.isPlaying) {
+      if (p.dbusName === last) return p
+      if (!active) active = p
+    } else if (p.playbackState === paused && (p.trackTitle || p.trackArtUrl || p.trackArtist || p.dbusName === last)) {
+      if (!fallback || p.dbusName === last) fallback = p
+    }
+  }
+  return active || fallback
+}
+
+function ordered(ids, preference) {
+  if (!Array.isArray(preference)) return ids.slice()
+  var first = preference.filter(function(id, i) { return ids.indexOf(id) >= 0 && preference.indexOf(id) === i })
+  return first.concat(ids.filter(function(id) { return first.indexOf(id) < 0 }))
+}
+
+function enqueue(queue, d, limit) {
+  var items = queue.filter(function(item) { return !d.group || item.group !== d.group })
+  items.push(d)
+  return items.sort(function(a, b) { return b.priority - a.priority || a.at - b.at }).slice(0, limit)
+}
+
+// LRC supports multiple timestamps per line and a global millisecond offset.
+function lyrics(text) {
+  var lines = String(text || "").slice(0, 262144).split(/\r?\n/)
+  var result = [], offset = 0
+  for (var line of lines) {
+    var adjust = /^\[offset:([+-]?\d+)\]/i.exec(line)
+    if (adjust) offset = Number(adjust[1]) / 1000
+    var stamp = /\[(\d+):(\d{2}(?:\.\d+)?)\]/g, match
+    var words = clean(line.replace(stamp,""),180)
+    while ((match = stamp.exec(line)) && result.length < 3000)
+      result.push({ time: Number(match[1]) * 60 + Number(match[2]), text: words })
+  }
+  for (var row of result) row.time -= offset
+  return result.sort(function(a,b) { return a.time - b.time })
+}
+
+function lyricAt(lines, seconds) {
+  var lo = 0, hi = lines.length
+  while (lo < hi) {
+    var mid = (lo + hi) >> 1
+    if (lines[mid].time <= seconds) lo = mid + 1
+    else hi = mid
+  }
+  return lo ? lines[lo-1].text : ""
+}
+
+// Accept local shortcuts only. Preserve literal percent signs in plain paths.
+function localFiles(data) {
+  var paths = String(data).split(/[\r\n]+/)
+  var result = []
+  for (var i = 0; i < paths.length && result.length < 24; i++) {
+    var path = paths[i]
+    try {
+      if (/^file:/i.test(path)) {
+        var match = /^file:(?:\/\/(?:localhost)?)?(\/[^?#]*)$/i.exec(path)
+        if (!match) continue
+        path = decodeURIComponent(match[1])
+      }
+      if (!/^\/[^/]/.test(path) || /[\x00-\x1f]/.test(path)) continue
+      var url = "file://" + path.split("/").map(encodeURIComponent).join("/")
+      if (result.indexOf(url) === -1) result.push(url)
+    } catch (_) { continue }
+  }
+  return result
 }

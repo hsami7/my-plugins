@@ -27,7 +27,20 @@ Item {
     }
     return out
   }
-  readonly property int maxRows: 4
+  property var insights: ({})
+  property string expandedSession: ""
+  Process {
+    id: reader
+    command: [root.island.pluginDir + "/bin/island-insights"]
+    stdout: StdioCollector { onStreamFinished: root.insights = Model.parseJson(this.text) || ({}) }
+  }
+  Timer {
+    interval: 5000; repeat: true; triggeredOnStart: true
+    running: root.visible && !root.island.sharing
+    onTriggered: if (!reader.running) reader.running = true
+  }
+  property bool showAll: false
+  readonly property int maxRows: showAll ? rows.length : 4
 
   implicitHeight: col.implicitHeight
 
@@ -103,11 +116,27 @@ Item {
       if (!msg || askProc.running) return
       var project = String(root.island.opt("assistantProject", ""))
       if (!project) { askBox.sent = root.island.tr("ask.noProject"); return }
-      askProc.command = ["/home/neger7lost/.t3/bin/t3", "thread", "start", "--title", msg.slice(0, 60), project, msg]
+      askProc.command = [Quickshell.env("HOME") + "/.t3/bin/t3", "thread", "start", "--title", msg.slice(0, 60), project, msg]
       askProc.running = true
       askField.text = ""
       root.island.typing = false
       askField.focus = false
+    }
+
+    PlainText {
+      width: parent.width
+      color: root.island.subtle
+      font.pixelSize: Style.font.bodySmall
+      visible: !!text
+      text: {
+        var d = root.agents.stateData.daily || {}
+        if (d.date !== Qt.formatDate(root.island.clock,"yyyy-MM-dd")) d = {}
+        var parts = [], a = root.insights
+        if (a.tokens != null || d.tokens != null)
+          parts.push(root.island.tr("agent.tokens").arg(((a.tokens || 0)+(d.tokens || 0)).toLocaleString(root.island.locale,"f",0)))
+        if (a.cost != null || d.costUsd != null) parts.push("$" + ((a.cost || 0)+(d.costUsd || 0)).toFixed(3))
+        return parts.length ? root.island.tr("agent.today").arg(parts.join("   ")) : ""
+      }
     }
 
     // A tile per agent: what it's doing, its 5-hour / weekly limits.
@@ -239,6 +268,8 @@ Item {
         id: row
         readonly property var a: modelData.agent
         readonly property var s: modelData.session
+        readonly property var report: s && !s.remote && root.insights.runs ? root.insights.runs[s.t3Thread] || {} : {}
+        readonly property var steps: report.events && report.events.length ? report.events : s && s.timeline || []
         readonly property string st: !s ? "working"
           : s.state === "waiting" && s.attention ? "attention"
           : Model.isError(s, root.agents.now) ? "error" : s.state
@@ -275,6 +306,7 @@ Item {
 
         Column {
           id: inner
+          z: 1
           anchors.left: markBox.right
           anchors.leftMargin: Style.space(12)
           anchors.right: parent.right
@@ -320,7 +352,7 @@ Item {
                     return lv === "permission" ? isl.tr("session.permission") : lv === "error" ? isl.tr("session.error") : isl.tr("session.question")
                   }
                   if (row.st === "error") return isl.tr("session.error") + (row.s.repeats > 1 ? "  " + isl.tr("session.repeats").arg(row.s.repeats) : "")
-                  if (row.st === "working") return row.s ? isl.tr("session.workingFor").arg(Model.elapsed(row.s.since, now)) : isl.tr("agent.working")
+                  if (row.st === "working") return row.s ? isl.tr("session.workingFor").arg(Model.elapsed(row.s.started || row.s.since, now)) : isl.tr("agent.working")
                   if (row.s && row.s.attention && row.s.attention.level === "done") return isl.tr("session.doneAgo").arg(Model.elapsed(row.s.attention.at, now))
                   return isl.tr("agent.idle")
                 }
@@ -339,11 +371,46 @@ Item {
             text: !row.s ? ""
               : row.s.attention && row.s.attention.message ? row.s.attention.message
               : row.st === "error" ? root.island.tr("alert.errorGeneric")
-              : row.s.message || ""
+              : row.s.message || (row.steps.length && row.st === "working" ? String(row.steps[0][0]).replace(/_/g," ") : "")
+          }
+          PlainText {
+            width: parent.width
+            visible: !!text
+            color: root.island.subtle
+            font.pixelSize: Style.font.caption
+            text: {
+              var s = row.s, parts = []
+              if (!s) return ""
+              if (s.started && row.st !== "working") parts.push(Model.elapsed(s.started, s.state === "waiting" ? root.agents.now : s.updated))
+              if (s.tokens >= 0) parts.push(root.island.tr("agent.tokens").arg(s.tokens.toLocaleString(root.island.locale, "f", 0)))
+              if (s.costUsd >= 0) parts.push("$" + s.costUsd.toFixed(4))
+              if (row.report.files) parts.push(root.island.tr("agent.changes").arg(row.report.files).arg(row.report.added).arg(row.report.removed))
+              return parts.join("  ·  ")
+            }
+          }
+          Column {
+            width: parent.width
+            visible: row.steps.length > 0 && !!row.s
+            spacing: Style.space(3)
+            Chip {
+              text: root.island.tr("agent.timeline")
+              glyph: root.expandedSession === (row.s && row.s.key) ? "−" : "+"
+              onClicked: root.expandedSession = root.expandedSession === row.s.key ? "" : row.s.key
+            }
+            Repeater {
+              model: row.s && root.expandedSession === row.s.key ? row.steps : []
+              PlainText {
+                width: parent.width
+                color: index === 0 ? root.island.textColor : root.island.subtle
+                font.pixelSize: Style.font.bodySmall
+                text: Qt.formatTime(new Date(modelData[1]),"HH:mm:ss") + "    " + String(modelData[0]).replace(/_/g," ")
+              }
+            }
           }
         }
 
         MouseArea {
+          z: 0
           id: rowMouse
           anchors.fill: parent
           hoverEnabled: true
@@ -357,12 +424,11 @@ Item {
       }
     }
 
-    PlainText {
+    Chip {
       visible: root.rows.length > root.maxRows
       x: Style.space(6)
       text: root.island.tr("agents.more").arg(root.rows.length - root.maxRows)
-      color: root.island.subtle
-      font.pixelSize: Style.font.caption
+      onClicked: root.showAll = true
     }
 
     // Nothing live: say so, and show what was found on this machine.

@@ -475,6 +475,29 @@ def update(d, key, info, state, level, quiet, message, request=None, clear_reque
                 state = None
             if state and state != prev:
                 s["since"] = t
+            if state == "working" and prev in (None, "idle"):
+                s["started"] = t
+                s["message"] = ""
+                s.pop("tokens", None)
+                s.pop("costUsd", None)
+            # Local non-T3 agents report cumulative per-session counters.
+            # Count only new usage. T3 provides its own per-turn totals.
+            day = time.strftime("%Y-%m-%d")
+            if (data.get("daily") or {}).get("date") != day:
+                data["daily"] = {"date": day}
+            if info.get("host") != "t3":
+                for field in ("tokens", "costUsd"):
+                    if field not in info:
+                        continue
+                    before = s.get("counters", {}).get(field, 0)
+                    current = info[field]
+                    delta = current - before if current >= before else current
+                    data["daily"][field] = data["daily"].get(field, 0) + delta
+                    s.setdefault("counters", {})[field] = current
+            if state and (state != prev or message):
+                timeline = s.get("timeline", [])
+                timeline.append({"at": t, "label": clean(info.get("tool") or level or state, 60)})
+                s["timeline"] = timeline[-8:]
             s.update(info)
             s["updated"] = t
             if state:
@@ -612,6 +635,10 @@ def main():
         host = os.environ["ISLAND_TEST_HOST"]
     cwd = clean(payload.get("cwd") or payload.get("directory") or (proc_cwd(agent_pid) if agent_pid else ""), 400)
 
+    # Codex emits this before T3's automated review. Only T3 can tell us
+    # whether the user must actually decide. Do not change the decision.
+    if agent == "codex" and host == "t3" and event == "PermissionRequest":
+        return
     state, level, quiet, message, request = normalize(agent, event, payload, cwd)
     if state is None and level is None:
         return
@@ -629,6 +656,17 @@ def main():
     }
     # Inside T3 Code each agent knows its thread: clicking it opens that exact
     # thread (t3code://threads/<environment>/<thread>), not just the window.
+    info["tool"] = clean(payload.get("tool_name") or payload.get("toolName") or "", 60)
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        tokens = usage.get("total_tokens")
+        if tokens is None and all(type(usage.get(k)) is int for k in ("input_tokens", "output_tokens")):
+            tokens = usage["input_tokens"] + usage["output_tokens"]
+        if type(tokens) is int and 0 <= tokens < 10**12:
+            info["tokens"] = tokens
+    cost = payload.get("total_cost_usd")
+    if type(cost) in (float, int) and 0 <= cost < 10**7:
+        info["costUsd"] = cost
     if host == "t3":
         thread, env = t3_thread(sid)
         if thread and env:
@@ -716,6 +754,9 @@ def valid_answers(tool_input, picks):
     out = {}
     for q, pick in zip(questions, picks):
         opts = [o for o in (q.get("options") or []) if isinstance(o, dict) and isinstance(o.get("label"), str)]
+        if isinstance(pick, str) and 0 < len(pick.strip()) <= 500:
+            out[q["question"]] = pick.strip()
+            continue
         if not isinstance(pick, list) or not pick:
             return None
         idx = sorted({i for i in pick if isinstance(i, int) and 0 <= i < len(opts)})

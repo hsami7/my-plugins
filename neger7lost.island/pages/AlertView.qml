@@ -31,11 +31,21 @@ Item {
   property int qIndex: 0
   property var picks: []
   property string forId: ""
-  onRChanged: if (r && r.id !== forId) { forId = r.id; qIndex = 0; picks = [] }
+  property bool editing: reply.activeFocus
+  onQIndexChanged: reply.clear()
+  function submitText() {
+    if (island.sendingReply || !reply.text.trim() || !island.answerable(forId)) return
+    var next = picks.slice()
+    next[qIndex] = reply.text.trim()
+    picks = next
+    advance()
+  }
+  onRChanged: if (r && r.id !== forId) { forId = r.id; qIndex = 0; picks = []; reply.clear(); reply.focus = false }
   readonly property var q: isQuestion && r.questions.length ? r.questions[Math.min(qIndex, r.questions.length - 1)] : null
   readonly property var current: picks[qIndex] || []
 
   function choose(i) {
+    if (island.sendingReply || !island.answerable(forId)) return
     var next = picks.slice()
     var cur = (next[qIndex] || []).slice()
     if (q.multiSelect) {
@@ -75,6 +85,11 @@ Item {
     width: root.width - root.pad * 2
     spacing: Style.space(12)
 
+    Chip {
+      visible: root.island.pending.length > 0
+      text: root.island.tr("alerts.next").arg(root.island.pending.length)
+      onClicked: root.island.advanceAlert(true)
+    }
     Row {
       width: parent.width
       spacing: Style.space(12)
@@ -112,7 +127,7 @@ Item {
           font.bold: true
           font.pixelSize: Style.font.title
           text: root.isQuestion ? root.island.tr("alert.question").arg(root.d.name || "")
-            : root.d.titleKey ? root.island.tr(root.d.titleKey).arg(root.d.name || "") : ""
+            : root.island.bannerTitle(root.d)
         }
         PlainText {
           width: parent.width
@@ -212,6 +227,12 @@ Item {
     Column {
       visible: root.isQuestion
       width: parent.width
+      PlainText {
+        visible: root.island.sendingReply || (!!root.forId && root.island.failedReply === root.forId)
+        text: root.island.tr(root.island.sendingReply ? "question.sending" : "question.failed")
+        color: root.island.sendingReply ? root.island.subtle : root.island.bad
+        font.pixelSize: Style.font.bodySmall
+      }
       spacing: Style.space(6)
 
       Row {
@@ -241,7 +262,7 @@ Item {
           font.pixelSize: Style.font.caption
         }
         PlainText {
-          visible: !!root.q && root.q.multiSelect
+          visible: !!root.q && !!root.q.multiSelect
           anchors.verticalCenter: qHeader.verticalCenter
           text: root.island.tr("question.pickMany")
           color: root.island.subtle
@@ -292,6 +313,8 @@ Item {
             PlainText {
               width: parent.width
               text: modelData.label
+              wrapMode: Text.WordWrap
+              maximumLineCount: 2
               font.bold: true
               font.pixelSize: Style.font.bodySmall
             }
@@ -315,6 +338,27 @@ Item {
         }
       }
 
+      Rectangle {
+        width: parent.width; height: Style.space(36); radius: Style.space(10)
+        color: "#1e1e20"
+        TextInput {
+          id: reply
+          readOnly: root.island.sendingReply
+          anchors { left: parent.left; leftMargin: Style.space(10); right: submit.left; rightMargin: Style.space(6); verticalCenter: parent.verticalCenter }
+          color: root.island.textColor
+          clip: true; maximumLength: 500
+          font.pixelSize: Style.font.bodySmall
+          Keys.onReturnPressed: root.submitText()
+          PlainText { text: root.island.tr("question.custom"); visible: !reply.text; color: root.island.subtle; font.pixelSize: Style.font.bodySmall }
+        }
+        Chip {
+          id: submit
+          anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+          glyph: "\u{F048A}"
+          enabledState: !root.island.sendingReply && !!reply.text.trim()
+          onClicked: root.submitText()
+        }
+      }
       Item {
         width: parent.width
         height: Style.space(32)

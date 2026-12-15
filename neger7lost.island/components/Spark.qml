@@ -18,11 +18,11 @@ Canvas {
     var ctx = getContext("2d")
     ctx.reset()
     var v = root.values || []
-    if (v.length < 5 || width <= 0 || height <= 0) return
+    if (v.length < 2 || width <= 0 || height <= 0) return
     // Scale to what's there (3% CPU shouldn't be a flat line at the bottom).
     var peak = Math.max.apply(null, v)
     var top = Math.min(root.max, Math.max(10, Math.ceil(peak * 1.25 / 10) * 10))
-    var step = width / Math.max(1, root.capacity - 1)
+    var step = width / Math.max(1, v.length - 1)
     var x0 = width - step * (v.length - 1)
     function y(val) { return height - 1 - Math.max(0, Math.min(1, val / top)) * (height - 2) }
     ctx.beginPath()

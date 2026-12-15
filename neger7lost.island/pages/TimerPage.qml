@@ -9,7 +9,7 @@ Item {
   property var island
   readonly property var t: island.timerService
 
-  implicitHeight: Style.space(128)
+  implicitHeight: Style.space(160)
 
   Ring {
     id: dial
@@ -51,8 +51,20 @@ Item {
     anchors.verticalCenter: parent.verticalCenter
     spacing: Style.space(10)
 
+    Chip {
+      visible: !root.t.active
+      text: root.island.tr("timer.pomodoro")
+      glyph: "\u{F051F}"
+      onClicked: root.t.pomodoro()
+    }
+    PlainText {
+      visible: !!root.t.phase
+      text: root.t.phase ? root.island.tr("timer." + root.t.phase).arg(root.t.rounds) : ""
+      color: root.island.accent
+    }
     // Presets (start a countdown right away)
     Flow {
+      visible: !root.t.active
       width: parent.width
       spacing: Style.space(6)
       Repeater {

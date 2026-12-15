@@ -94,7 +94,7 @@ def load(path):
     return data if isinstance(data, dict) else {}
 
 
-def save(path, data):
+def save(path, data, backup=True):
     """Write through symlinks (dotfile managers), keep the file's mode, back it up."""
     import tempfile
     real = os.path.realpath(path)
@@ -102,7 +102,7 @@ def save(path, data):
     mode = 0o600
     if os.path.exists(real):
         mode = os.stat(real).st_mode & 0o777
-        shutil.copy2(real, f"{real}.bak-island-{int(time.time())}")
+        if backup: shutil.copy2(real, f"{real}.bak-island-{int(time.time())}")
     fd, tmp = tempfile.mkstemp(prefix=".island-", dir=os.path.dirname(real))
     try:
         with os.fdopen(fd, "w") as f:
@@ -343,7 +343,9 @@ def vps_rename(target, name):
         if isinstance(s, dict) and s.get("host") == target:
             s["name"] = name
             found = True
-    if not found:
+    if target == "local":
+        cfg["laptopName"] = name
+    elif not found:
         sys.exit("island-setup: not a saved server: " + target)
     save(CONFIG, cfg)
     print(json.dumps({"ok": True}))
@@ -425,6 +427,24 @@ def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "status":
         status()
+    elif cmd == "preferences" and len(args) == 1:
+        patch = json.loads(args[0])
+        allowed = {"compactWidth", "compactHeight", "radius", "motion", "bounce", "volume", "tone",
+                   "sound", "quietFullscreen", "priority", "disabled", "tabOrder", "screen", "clipboard", "layouts", "remember", "hover", "hideShared", "dedupe", "focusQuiet", "history"}
+        if not isinstance(patch, dict) or not patch.keys() <= allowed:
+            sys.exit("Unknown preference")
+        if "history" in patch:
+            if not isinstance(patch["history"], list):
+                sys.exit("Invalid history")
+            patch["history"] = [
+                {"at": item.get("at", 0), "title": str(item.get("title", ""))[:120],
+                 "page": str(item.get("page", "home"))[:20], "key": str(item.get("key", ""))[:80],
+                 "color": str(item.get("color", ""))[:20]}
+                for item in patch["history"][:40] if isinstance(item, dict)
+            ]
+        cfg = load(CONFIG)
+        cfg.update(patch)
+        save(CONFIG, cfg, backup=False)
     elif cmd == "connect":
         for a in pick(args):
             connect(a)

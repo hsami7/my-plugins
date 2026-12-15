@@ -30,7 +30,6 @@ Item {
     if (!(len > 0 && len <= 1440)) { eventError = island.tr("cal.evBadLength"); return }
     var start = dayStart(selected) + Number(t[1]) * 3600000 + Number(t[2]) * 60000
     eventError = ""
-    eventError = ""
     if (root.destination === "local")
       eventProc.command = [island.pluginDir + "/bin/island-calendar", "event-add", String(start), String(len), evTitle.text.trim(), evLocation.text.trim()]
     else

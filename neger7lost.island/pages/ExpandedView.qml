@@ -12,7 +12,7 @@ Item {
   readonly property int pad: Style.space(14)
   // In the order you reach for them: the overview, your agents, what's
   // playing, then time (timer, calendar, prayer), the weather, your servers.
-  readonly property var tabs: [
+  readonly property var catalog: [
     { id: "home", glyph: "\u{F02DC}", label: island.tr("tab.home") },
     { id: "calendar", glyph: "\u{F00ED}", label: island.tr("tab.calendar") },
     { id: "ai", glyph: "\u{F06A9}", label: island.tr("tab.ai") },
@@ -21,21 +21,19 @@ Item {
     { id: "prayer", glyph: "\u{F1827}", label: island.tr("tab.prayer") },
     { id: "weather", glyph: "\u{F0595}", label: island.tr("tab.weather") },
     { id: "timer", glyph: "\u{F051F}", label: island.tr("tab.timer") },
-    { id: "plugins", glyph: "\u{F0A66}", label: island.tr("tab.plugins") }
+    { id: "shelf", glyph: "\u{F0256}", label: island.tr("tab.shelf") },
+    { id: "plugins", glyph: "\u{F0A66}", label: island.tr("tab.plugins") },
+    { id: "history", glyph: "\u{F02DA}", label: island.tr("tab.history") },
+    { id: "settings", glyph: "\u{F0493}", label: island.tr("tab.settings") }
   ]
-  readonly property Item current: island.page === "ai" ? aiPage
-    : island.page === "media" ? mediaPage
-    : island.page === "timer" ? timerPage
-    : island.page === "calendar" ? calendarPage
-    : island.page === "prayer" ? prayerPage
-    : island.page === "weather" ? weatherPage
-    : island.page === "servers" ? serversPage
-    : island.page === "plugins" ? pluginsPage
-    : homePage
-
+  readonly property var allTabs: island.tabOrder.map(function(id) {
+    return root.catalog.find(function(t) { return t.id === id })
+  })
+  readonly property var tabs: allTabs
+  readonly property real pageHeight: loader.item ? loader.item.implicitHeight : 0
   // The page is scrolled when it's taller than the screen allows.
   readonly property real maxPages: (island.targetScreen ? island.targetScreen.height : Style.space(900)) - Style.space(170)
-  readonly property real pagesHeight: Math.min(current.implicitHeight, maxPages)
+  readonly property real pagesHeight: Math.min(pageHeight, maxPages)
   implicitHeight: tabStrip.y + tabStrip.height + Style.space(10) + pagesHeight + pad
   height: implicitHeight
 
@@ -86,6 +84,7 @@ Item {
           }
           PlainText {
             anchors.verticalCenter: parent.verticalCenter
+            visible: false
             text: modelData.app
             color: Model.PRIVACY[modelData.kind].color
             font.pixelSize: Style.font.caption
@@ -106,38 +105,61 @@ Item {
     width: root.width - root.pad * 2
     height: Style.space(32)
     radius: height / 2
-    color: Qt.rgba(1, 1, 1, 0.06)
+    color: "transparent"
 
     // Inactive tabs are just their icon; the open one also shows its name.
-    readonly property real narrow: Style.space(34)
-    readonly property real wide: width - Style.space(6) - narrow * (root.tabs.length - 1)
+    // Long-press and drag any icon to reorder tabs like on Android.
+    readonly property real narrow: Style.space(29)
+    readonly property real wide: width - Style.space(6) - narrow * (root.catalog.length - 1)
+    property string draggingId: ""
+    property var draftOrder: []
+    property real dragX: 0
+    readonly property var liveOrder: draggingId !== "" && draftOrder.length ? draftOrder : root.island.tabOrder
     readonly property int idx: {
-      for (var i = 0; i < root.tabs.length; i++) if (root.tabs[i].id === root.island.page) return i
-      return 0
+      var i = liveOrder.indexOf(root.island.page)
+      return i >= 0 ? i : 0
+    }
+    function slotX(slot) {
+      var pad3 = Style.space(3)
+      return slot <= idx ? pad3 + slot * narrow : pad3 + (slot - 1) * narrow + wide
+    }
+    function slotAt(px) {
+      var pad3 = Style.space(3)
+      var activeX = pad3 + idx * narrow
+      var s = px < activeX ? Math.floor((px - pad3) / narrow)
+        : px < activeX + wide ? idx
+        : idx + 1 + Math.floor((px - (activeX + wide)) / narrow)
+      return Math.max(0, Math.min(liveOrder.length - 1, s))
     }
 
     Rectangle {
       id: selection
-      x: Style.space(3) + tabStrip.idx * tabStrip.narrow
+      x: tabStrip.slotX(tabStrip.idx)
       y: Style.space(3)
       width: tabStrip.wide
       height: tabStrip.height - Style.space(6)
       radius: height / 2
-      color: Qt.rgba(1, 1, 1, 0.13)
+      color: "#252529"
       Behavior on x { NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
     }
 
-    Row {
-      x: Style.space(3)
-      anchors.verticalCenter: parent.verticalCenter
+    Item {
+      anchors.fill: parent
       Repeater {
-        model: root.tabs
+        model: root.catalog
         Item {
           id: tab
           readonly property bool active: root.island.page === modelData.id
+          readonly property bool dragging: tabStrip.draggingId === modelData.id
+          readonly property int slot: Math.max(0, tabStrip.liveOrder.indexOf(modelData.id))
+          x: dragging ? Math.max(0, Math.min(tabStrip.width - width, tabStrip.dragX - width / 2)) : tabStrip.slotX(slot)
+          z: dragging ? 10 : active ? 2 : 1
           width: active ? tabStrip.wide : tabStrip.narrow
           height: tabStrip.height
+          scale: dragging ? 1.15 : 1.0
+          Behavior on x { enabled: !tab.dragging; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
           Behavior on width { NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+          Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
           readonly property color dot: {
             var isl = root.island
             // Amber: needs you. Red: failed. Faint: working (nothing to do).
@@ -163,7 +185,7 @@ Item {
               PlainText {
                 id: tabIcon
                 text: modelData.glyph
-                color: tab.active || tabMouse.containsMouse ? root.island.textColor : root.island.subtle
+                color: tab.dragging ? root.island.accent : (tab.active || tabMouse.containsMouse ? root.island.textColor : root.island.subtle)
                 font.pixelSize: Style.font.subtitle
                 anchors.centerIn: parent
               }
@@ -180,6 +202,7 @@ Item {
             PlainText {
               visible: tab.active
               text: modelData.label
+              width: Math.min(implicitWidth, Math.max(0, tabStrip.wide - tabIcon.implicitWidth - Style.space(18)))
               font.pixelSize: Style.font.bodySmall
               font.bold: true
               anchors.verticalCenter: parent.verticalCenter
@@ -190,8 +213,45 @@ Item {
             id: tabMouse
             anchors.fill: parent
             hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.island.page = modelData.id
+            pressAndHoldInterval: 300
+            property bool dragged: false
+            cursorShape: tab.dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+            onPressed: dragged = false
+            onPressAndHold: function(e) {
+              dragged = true
+              tabStrip.draftOrder = root.island.tabOrder.slice()
+              tabStrip.dragX = tab.x + e.x
+              tabStrip.draggingId = modelData.id
+            }
+            onPositionChanged: function(e) {
+              if (!tab.dragging) return
+              var px = tab.x + e.x
+              tabStrip.dragX = px
+              var from = tabStrip.draftOrder.indexOf(modelData.id)
+              var to = tabStrip.slotAt(px)
+              if (from >= 0 && to !== from) {
+                var next = tabStrip.draftOrder.slice()
+                next.splice(to, 0, next.splice(from, 1)[0])
+                tabStrip.draftOrder = next
+              }
+            }
+            onReleased: {
+              if (tab.dragging) {
+                var order = tabStrip.draftOrder.slice()
+                tabStrip.draggingId = ""
+                tabStrip.draftOrder = []
+                root.island.layoutOption("tabOrder", order)
+              }
+            }
+            onCanceled: {
+              dragged = false
+              tabStrip.draggingId = ""
+              tabStrip.draftOrder = []
+            }
+            onClicked: {
+              if (dragged) { dragged = false; return }
+              root.island.page = modelData.id
+            }
           }
         }
       }
@@ -207,27 +267,45 @@ Item {
     width: root.width - root.pad * 2
     height: root.pagesHeight
     contentWidth: width
-    contentHeight: root.current.implicitHeight
+    contentHeight: root.pageHeight
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     interactive: contentHeight > height
 
-    Item {
-    id: pages
-    width: pagesFlick.width
-    height: root.current.implicitHeight
-
-    HomePage { id: homePage; island: root.island; width: parent.width; visible: root.current === homePage }
-    AgentsPage { id: aiPage; island: root.island; width: parent.width; visible: root.current === aiPage }
-    MusicPage { id: mediaPage; island: root.island; width: parent.width; visible: root.current === mediaPage }
-    TimerPage { id: timerPage; island: root.island; width: parent.width; visible: root.current === timerPage }
-    CalendarPage { id: calendarPage; island: root.island; width: parent.width; visible: root.current === calendarPage }
-    PrayerPage { id: prayerPage; island: root.island; width: parent.width; visible: root.current === prayerPage }
-    WeatherPage { id: weatherPage; island: root.island; width: parent.width; visible: root.current === weatherPage }
-    ServersPage { id: serversPage; island: root.island; width: parent.width; visible: root.current === serversPage }
-    PluginsPage { id: pluginsPage; island: root.island; width: parent.width; visible: root.current === pluginsPage }
+    Loader {
+      id: loader
+      width: pagesFlick.width
+      active: root.shown || root.visible
+      readonly property var names: ({ more:"More", shelf:"Shelf", home: "Home", ai: "Agents", media: "Music", timer: "Timer", calendar: "Calendar",
+        prayer: "Prayer", weather: "Weather", servers: "Servers", plugins: "Plugins", settings: "Settings", history: "History" })
+      function loadPage() {
+        pagesFlick.contentY = 0
+        root.island.typing = false
+        var opts = { island: root.island }
+        if (root.island.page === "more") {
+          opts.items = root.allTabs.slice(5)
+          opts.allItems = root.allTabs
+        }
+        setSource(Qt.resolvedUrl((names[root.island.page] || "Home") + "Page.qml"), opts)
+      }
+      Component.onCompleted: loadPage()
+      Connections {
+        target: root.island
+        function onPageChanged() { loader.loadPage() }
+      }
+      onLoaded: entrance.restart()
+      ParallelAnimation {
+        id: entrance
+        NumberAnimation { target: loader; property: "opacity"; from: 0; to: 1; duration: root.island.motionTime(160) }
+        NumberAnimation { target: loader; property: "y"; from: Style.space(7); to: 0; duration: root.island.motionTime(200); easing.type: Easing.OutCubic }
+      }
     }
+  }
 
+  Shortcut {
+    sequence: "Ctrl+K"
+    enabled: root.shown
+    onActivated: root.island.page = "more"
   }
 
   // Scroll over the tab strip to switch tabs.
@@ -236,7 +314,7 @@ Item {
     acceptedDevices: PointerDevice.Mouse
     onWheel: function(e) {
       if (e.y > tabStrip.y + tabStrip.height + Style.space(6)) return
-      var ids = root.tabs.map(function(t) { return t.id })
+      var ids = root.allTabs.map(function(t) { return t.id })
       var i = ids.indexOf(root.island.page)
       i = (i + (e.angleDelta.y < 0 ? 1 : -1) + ids.length) % ids.length
       root.island.page = ids[i]

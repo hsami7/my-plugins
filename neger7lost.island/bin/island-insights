@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Read only usage counters, change counts and activity kinds. No prompt or command bodies."""
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+base = Path(os.environ.get("T3CODE_HOME") or Path.home()/".t3")
+db = base/"userdata/statev2.sqlite"
+out = {"runs": {}}
+today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+try:
+    con = sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=0.3)
+    con.execute("PRAGMA query_only=ON")
+    stamp = today.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    tokens, cost = con.execute("""
+      SELECT sum(coalesce(json_extract(payload_json,'$.turnTokenUsage.inputTokens'),0)
+                 +coalesce(json_extract(payload_json,'$.turnTokenUsage.outputTokens'),0)),
+             sum(json_extract(payload_json,'$.turnTokenUsage.costUsd'))
+        FROM orchestration_v2_projection_provider_turns
+        WHERE completed_at >= ? AND json_type(payload_json,'$.turnTokenUsage.inputTokens')='integer'
+    """, (stamp,)).fetchone()
+    out.update(tokens=tokens, cost=cost)
+    for run, thread in con.execute("""
+      SELECT run_id,thread_id FROM orchestration_v2_projection_runs
+      WHERE status='running' OR completed_at>=? ORDER BY requested_at DESC LIMIT 24
+    """, (stamp,)):
+        if thread in out["runs"]:
+            continue
+        events = con.execute("""
+          SELECT type, updated_at FROM orchestration_v2_projection_turn_items
+          WHERE run_id=? AND type IN ('file_change','command_execution','web_search','dynamic_tool','checkpoint')
+          ORDER BY ordinal DESC LIMIT 8
+        """, (run,)).fetchall()
+        changes = con.execute("""
+          SELECT json_array_length(payload_json,'$.files'),
+                 (SELECT sum(json_extract(value,'$.additions')) FROM json_each(payload_json,'$.files')),
+                 (SELECT sum(json_extract(value,'$.deletions')) FROM json_each(payload_json,'$.files'))
+          FROM orchestration_v2_projection_checkpoints WHERE run_id=?
+          ORDER BY captured_at DESC LIMIT 1
+        """, (run,)).fetchone()
+        if not changes:
+            changes = con.execute("""
+              SELECT count(DISTINCT json_extract(f.value,'$.path')),
+                     sum(json_extract(f.value,'$.additions')),sum(json_extract(f.value,'$.deletions'))
+              FROM orchestration_v2_projection_turn_items t,json_each(t.payload_json,'$.files') f
+              WHERE t.run_id=? AND t.type='file_change'
+            """, (run,)).fetchone()
+        out["runs"][thread] = {"events": events, "files": changes[0] or 0,
+                               "added": changes[1] or 0, "removed": changes[2] or 0}
+    con.close()
+except (sqlite3.Error, ValueError):
+    pass
+print(json.dumps(out))

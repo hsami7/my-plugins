@@ -193,6 +193,42 @@ Item {
 
     // ------------------------------------------------ now
     // Whatever is running, controllable from here in one click: the AI
+    Column {
+      width: parent.width
+      spacing: Style.space(6)
+      visible: root.island.recording || !!root.island.live.download || Object.keys(root.island.live.jobs).length > 0
+      PlainText {
+        visible: root.island.recording
+        text: root.island.tr("activity.recording") + "   " + root.island.recordingTime
+        color: root.island.bad
+      }
+      PlainText {
+        visible: !!root.island.live.download
+        text: root.island.tr("activity.download") + "   " + root.island.live.download
+      }
+      Repeater {
+        model: Object.keys(root.island.live.jobs)
+        Column {
+          width: parent.width
+          spacing: Style.space(4)
+          readonly property var job: root.island.live.jobs[modelData] || null
+          PlainText {
+            width: parent.width
+            text: parent.job ? root.island.tr("activity." + parent.job.kind) + "   " + parent.job.progress + "%   " + parent.job.id : ""
+          }
+          Rectangle {
+            width: parent.width; height: Style.space(4); radius: height / 2
+            color: root.island.faint
+            Rectangle {
+              width: parent.width * (parent.parent.job ? parent.parent.job.progress / 100 : 0)
+              height: parent.height; radius: height / 2; color: root.island.accent
+              Behavior on width { NumberAnimation { duration: root.island.motionTime(180) } }
+            }
+          }
+        }
+      }
+    }
+
     // sessions (click goes to the session itself), the player, the timer.
     Column {
       id: nowCol
@@ -315,8 +351,13 @@ Item {
         radius: Style.space(18)
         color: Qt.rgba(1, 1, 1, 0.07)
         clip: true
-        Rectangle {
+        Artwork {
           id: mediaArt
+          MouseArea {
+            anchors.fill: parent
+            onClicked: root.island.page = "media"
+            onWheel: function(e) { root.island.adjustVolume(e.angleDelta.y > 0 ? 0.05 : -0.05) }
+          }
           x: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
           width: Style.space(50); height: width
@@ -553,7 +594,7 @@ Item {
           { id: "dnd", glyph: "\u{F009B}", label: root.island.tr("ctl.dnd"), on: controls.st.dnd },
           { id: "night", glyph: "\u{F050E}", label: root.island.tr("ctl.night"), on: controls.st.nightLight },
           { id: "awake", glyph: "\u{EF59}", label: root.island.tr("ctl.awake"), on: controls.st.stayAwake },
-          { id: "record", glyph: "\u{F044B}", on: root.island.privacyService.use.screen.length > 0,
+          { id: "record", glyph: "\u{F044B}", on: root.island.recording,
             label: root.island.tr("ctl.record") },
           { id: "reminder", glyph: "\u{F088C}", on: controls.st.reminders > 0,
             label: controls.st.reminders > 0 ? root.island.trn("ctl.reminders", controls.st.reminders) : root.island.tr("ctl.reminder") }

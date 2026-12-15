@@ -35,6 +35,7 @@ Item {
       onStreamFinished: {
         var next = Model.parsePrivacy(this.text)
         if (!next) return
+        root.use = next
         var now = {}
         for (var i = 0; i < root.kinds.length; i++) {
           var k = root.kinds[i]
@@ -46,7 +47,6 @@ Item {
         }
         root.seen = now
         root.primed = true
-        root.use = next
       }
     }
   }

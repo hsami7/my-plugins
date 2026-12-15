@@ -5,6 +5,12 @@ import QtQuick
 Item {
   id: root
 
+  property string phase: ""
+  property int rounds: 0
+  function pomodoro() {
+    rounds = 0
+    startTimer(1500, "focus")
+  }
   property string kind: ""        // "" | "timer" | "stopwatch"
   property bool running: false
   property real endAt: 0          // timer: wall clock it ends at
@@ -20,6 +26,7 @@ Item {
   readonly property string label: format(kind === "timer" ? Math.ceil(remainingMs / 1000) : Math.floor(elapsedMs / 1000))
 
   signal finished()
+  signal sleepFinished()
 
   function format(sec) {
     var s = Math.max(0, Math.floor(sec))
@@ -29,7 +36,8 @@ Item {
     return h > 0 ? h + ":" + two(m) + ":" + two(s) : m + ":" + two(s)
   }
 
-  function startTimer(seconds) {
+  function startTimer(seconds, stage) {
+    phase = stage || ""
     var ms = Math.max(1, Math.min(24 * 3600, Number(seconds) || 0)) * 1000
     kind = "timer"
     total = ms
@@ -46,6 +54,7 @@ Item {
   }
 
   function startStopwatch() {
+    phase = ""
     kind = "stopwatch"
     startedAt = Date.now()
     now = Date.now()
@@ -67,6 +76,7 @@ Item {
   }
 
   function stop() {
+    phase = ""
     kind = ""
     running = false
     heldMs = 0
@@ -80,7 +90,16 @@ Item {
     onTriggered: {
       root.now = Date.now()
       if (root.kind === "timer" && root.now >= root.endAt) {
-        root.stop()
+        if (root.phase === "sleep") {
+          root.stop()
+          root.sleepFinished()
+          return
+        }
+        if (root.phase === "focus") {
+          root.rounds++
+          root.startTimer(root.rounds % 4 ? 300 : 900, "break")
+        } else if (root.phase === "break") root.startTimer(1500, "focus")
+        else root.stop()
         root.finished()
       }
     }

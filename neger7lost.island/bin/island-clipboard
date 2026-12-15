@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Read only on an explicit user action. Keep clipboard text out of argv and files.
+set -euo pipefail
+case "${1:-}" in
+  files)
+    types=$(wl-paste --list-types)
+    for type in text/uri-list x-special/gnome-copied-files x-special/gnome-icon-list; do
+      if grep -Fxq "$type" <<<"$types"; then
+        exec wl-paste --no-newline --type "$type"
+      fi
+    done
+    exit 1 ;;
+  send)
+    [[ -n ${2:-} ]] || exit 1
+    wl-paste --no-newline --type text | timeout 60 localsend-cli send --to "$2" --text - ;;
+  *) exit 2 ;;
+esac

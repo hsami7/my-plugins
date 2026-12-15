@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Read LED state only. No keyboard input devices are opened."""
+from pathlib import Path
+import time
+
+leds = Path("/sys/class/leds")
+previous = {}
+while True:
+    for key, pattern in (("caps", "*::capslock"), ("keyboard", "*:kbd_backlight")):
+        values = []
+        for device in leds.glob(pattern):
+            try:
+                values.append(round(100 * int((device/"brightness").read_text()) / max(1, int((device/"max_brightness").read_text()))))
+            except (OSError, ValueError):
+                continue
+        if values:
+            value = max(values)
+            if key in previous and previous[key] != value:
+                print(key, value, flush=True)
+            previous[key] = value
+    time.sleep(0.6)

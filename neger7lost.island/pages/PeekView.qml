@@ -27,9 +27,11 @@ Item {
     var target = info.ring !== undefined ? info.ring : (info.percent || 0) / 100
     if (String(info.level || "").indexOf("battery") === 0 || info.ring !== undefined) {
       // The ring sweeps in: from empty when charging, otherwise from where it is.
-      batteryRingVal = info.level === "battery-in" || info.ring !== undefined ? 0 : Math.max(0, Math.min(1, target))
-      badgeScale = 0.95
+      if (!info.transient) batteryRingVal = info.level === "battery-in" || info.ring !== undefined ? 0 : Math.max(0, Math.min(1, target))
+      badgeScale = info.transient ? 1 : info.level === "bt" || info.level === "done" ? 0.78 : 0.95
+      var current = info
       Qt.callLater(function() {
+        if (root.info !== current) return
         batteryRingVal = Math.max(0, Math.min(1, target))
         badgeScale = 1
       })
@@ -53,7 +55,7 @@ Item {
     border.width: root.hasRing ? 0 : 1
     border.color: Qt.rgba(1, 1, 1, 0.1)
     scale: root.badgeScale
-    Behavior on scale { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: root.island.motionTime(260); easing.type: Easing.OutBack; easing.overshoot: root.island.bounce } }
 
     Ring {
       anchors.centerIn: parent
@@ -108,7 +110,7 @@ Item {
       width: parent.width
       font.bold: true
       font.pixelSize: Style.font.subtitle
-      text: root.d.titleKey ? root.island.tr(root.d.titleKey).arg(root.d.name || "") : (root.d.title || "")
+      text: root.island.bannerTitle(root.d)
     }
     PlainText {
       width: parent.width
@@ -136,7 +138,7 @@ Item {
     anchors.right: parent.right
     anchors.rightMargin: root.pad + Style.space(2)
     anchors.verticalCenter: badge.verticalCenter
-    text: root.d.side ? root.d.side : root.isBattery ? (root.d.percent >= 0 ? root.d.percent + "%" : "") : root.d.level === "privacy" ? "" : root.d.level === "track" ? "\u{F075A}" : root.d.level === "timer" ? "\u{F009E}" : root.d.level === "btlow" ? "\u{F12A1}" : root.d.level === "bt" ? "\u{F00B0}" : "\u{F012C}"
+    text: root.d.side ? root.d.side : root.isBattery ? (root.d.percent >= 0 ? root.d.percent + "%" : "") : root.d.level === "privacy" ? "" : root.d.level === "server" ? "\u{F0026}" : root.d.level === "track" ? "\u{F075A}" : root.d.level === "timer" ? "\u{F009E}" : root.d.level === "btlow" ? "\u{F12A1}" : root.d.level === "bt" ? "\u{F00B0}" : "\u{F012C}"
     color: root.d.color || root.island.good
     font.pixelSize: root.hasRing ? Style.font.subtitle : Style.font.heading
     font.bold: root.hasRing

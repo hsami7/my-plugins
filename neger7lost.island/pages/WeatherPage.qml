@@ -20,7 +20,7 @@ Item {
 
     PlainText {
       visible: !root.w
-      text: root.island.tr("weather.loading")
+      text: root.island.tr(root.today.weatherOn ? "weather.loading" : "weather.off")
       color: root.island.subtle
     }
 

@@ -1,0 +1,129 @@
+#!/usr/bin/env -S python3 -I
+"""Control only the clipboard plugin of an already paired KDE Connect device."""
+import configparser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from urllib.parse import unquote, urlparse
+
+SERVICE = "org.kde.kdeconnect"
+ROOT = "/modules/kdeconnect"
+PLUGIN = "kdeconnect_clipboard"
+
+
+def settings(device):
+    return Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "kdeconnect" / device / PLUGIN / "config"
+
+
+def automatic(device):
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    cfg.read(settings(device))
+    return cfg.getboolean("General", "autoShare", fallback=cfg.getboolean("General", "sendUnknown", fallback=True))
+
+
+def enable_auto(device):
+    path = settings(device)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for key, value in [("sendPassword", "false"), ("autoShare", "true")]:
+        subprocess.run(["kwriteconfig6", "--file", str(path), "--group", "General",
+                        "--key", key, "--type", "bool", value], check=True, timeout=3)
+
+
+def resolve_local_file(target):
+    if target.startswith("file://"):
+        parsed = urlparse(target)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError("Remote files are not supported")
+        target = unquote(parsed.path)
+    path = os.path.realpath(target)
+    if not os.path.isfile(path):
+        raise ValueError("File does not exist")
+    return path
+
+
+def default_share(device, file_path):
+    subprocess.run(["kdeconnect-cli", "--device", device, "--share", file_path],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
+
+def read_battery(call, path, online):
+    if not online:
+        return None, False
+    try:
+        props = call(path + "/battery", "org.freedesktop.DBus.Properties", "GetAll",
+                     "(s)", (SERVICE + ".device.battery",))
+        if isinstance(props, dict):
+            charge = props.get("charge")
+            charging = bool(props.get("isCharging", False))
+            if isinstance(charge, int) and 0 <= charge <= 100:
+                return charge, charging
+    except Exception:
+        pass
+    return None, False
+
+
+def query(call, args, share_fn=default_share):
+    paired = call(ROOT, "daemon", "deviceNames", "(bb)", (False, True))
+    online = call(ROOT, "daemon", "devices", "(bb)", (True, True))
+    action = args[0] if args else ""
+    target_id = args[1] if len(args) > 1 else ""
+    if args:
+        if target_id not in paired:
+            raise ValueError("Invalid device")
+        if action in ("pause", "enable", "ring") and len(args) != 2:
+            raise ValueError("Invalid action")
+        elif action == "share" and len(args) != 3:
+            raise ValueError("Invalid share arguments")
+        elif action not in ("pause", "enable", "ring", "share"):
+            raise ValueError("Invalid action")
+    if action in ("ring", "share") and target_id not in online:
+        raise ValueError("Device is offline")
+    if action == "ring":
+        call(ROOT + "/devices/" + target_id + "/findmyphone", "device.findmyphone", "ring", "()", ())
+    elif action == "share":
+        share_fn(target_id, resolve_local_file(args[2]))
+    rows = []
+    for device, name in paired.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_]+", device):
+            continue
+        path = ROOT + "/devices/" + device
+        if action in ("pause", "enable") and device == target_id:
+            # Reload after writing settings so the clipboard listener sees them.
+            call(path, "device", "setPluginEnabled", "(sb)", (PLUGIN, False))
+            if action == "enable":
+                enable_auto(device)
+                call(path, "device", "setPluginEnabled", "(sb)", (PLUGIN, True))
+        enabled = call(path, "device", "isPluginEnabled", "(s)", (PLUGIN,))
+        is_online = device in online
+        loaded = is_online and call(path, "device", "hasPlugin", "(s)", (PLUGIN,))
+        state = ("paused" if not enabled else "offline" if not is_online else
+                 "unavailable" if not loaded else "auto" if automatic(device) else "manual")
+        charge, charging = read_battery(call, path, is_online)
+        rows.append(dict(id=device, name=name, state=state, enabled=enabled,
+                         battery=charge, charging=charging))
+    return dict(state="ready" if rows else "pair", devices=rows)
+
+
+def main():
+    if not shutil.which("kdeconnect-cli"):
+        return dict(state="missing")
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    def call(path, interface, method, signature, args):
+        iface = interface if "." in interface and interface.startswith("org.") else SERVICE + "." + interface
+        result = bus.call_sync(SERVICE, path, iface, method,
+                               GLib.Variant(signature, args), None, Gio.DBusCallFlags.NONE, 2500, None)
+        return result.unpack()[0] if result.n_children() else None
+    return query(call, sys.argv[1:])
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main()))
+    except Exception:
+        print(json.dumps(dict(state="error")))
+        sys.exit(1)

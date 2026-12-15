@@ -6,10 +6,11 @@ straight through to whatever is under it.
 
 | State | What it shows |
 |---|---|
-| **Compact** | The clock, always; privacy icons only while something is in use; a running timer's ring and countdown, or a meeting's "in 8m", on the right. Working agents ride outside on the left as a bubble so the pill stays calm |
+| **Compact** | The clock by default, privacy icons only while something is in use; a running timer's ring and countdown, or a meeting's "in 8m", on the right. Working agents ride outside on the left as a bubble so the pill stays calm |
 | **Bubbles** | Working agents (with their spinner) and secondary live activities (headset, timer, music) split off beside the island as droplets; click one to open it, middle-click music/timer to pause |
 | **Alert** | An agent needs you (permission, a question, an error) or a server is in trouble: the island opens, glows (amber: it asks; red: it failed), nudges and chimes. **Go to it** opens the agent's exact place |
 | **Permission card** | Claude Code (in a terminal **and inside T3 Code**), Codex (in a terminal) and OpenCode ask right on the island: what it wants to run, write or edit (diffs in color), and **Deny · Always · Allow** (keys N · A · Y). The agent's own prompt stays live, so answering there works too |
+| **T3 questions** | While T3 Code is focused, click the compact alert to answer. Switch apps and a pending question opens automatically if auto-open is enabled and quiet mode is off. Select an option or type a reply. The installed T3 CLI sends the reply to the waiting thread after a request check. Approvals and secret prompts stay in T3. |
 | **Question card** | When Claude asks you something (AskUserQuestion), its options become buttons on the island (keys 1–6; several questions one after another; multi-select with Send). "Answer in the terminal / T3 Code instead" hands it back |
 | **Headset** | A connected Bluetooth headset rides along as a bubble with its battery ring; a peek when it connects, a warning when its battery runs low |
 | **Home** | Changes with what's running. **Now**: each AI session that's working, needs you or just failed (click: straight to that session), the player with ⏮ ⏯ ⏭, a running timer with pause / stop. Then your next event and prayer, quick controls (Silence, Night light, Stay awake, Reminder), warnings, and pills for privacy, headset and your servers (the worst one first) |
@@ -25,6 +26,116 @@ straight through to whatever is under it.
 | **Peek** | A short banner: an agent finished, a server recovered, a new track, time's up, battery/profile change, prayer. Clicking one goes where it's about, like a notification: the agent's thread or window, the app using your mic, the player, the meeting link |
 | **Open** | Home · Calendar · AI · Media · Timer · Prayer · Weather · Servers · Plugins: one topic per page, in the order you reach for them; the open tab shows its name, the others just their icon, with an inline dot when something on them is live |
 
+## Using the island
+
+Hover for a preview with live controls. The first five tabs are shortcuts.
+**More** opens a directory of all pages. Settings saves the width, minimal
+mode and tab order for the active monitor. The last content page is remembered
+until the shell restarts. A selected timer, event or media player gets priority
+for 30 seconds. Requests for your attention still come first.
+
+**Servers** opens by right-clicking the island. Select a server, then click
+its name or status, a gauge, graph, fact or process to inspect it. Back
+returns to the same server. The graphs use the latest 60 samples, with
+faster sampling while the page is open. Network rates are interface traffic.
+The SSH count tracks SSH client processes. Intel GPU activity estimates the
+percentage of the sample outside RC6 sleep. Hardware without a supported
+counter omits the GPU chart. The probe lists up to four mounts, eight busy
+processes, twelve container names and three failed unit names.
+
+**More → Shelf** keeps up to 24 local file shortcuts in memory. Drop files
+onto the island or use **Paste files** (Ctrl+V with Shelf focused) after
+copying files in a file manager. Shelf stays open while you switch windows.
+**Done** closes it. New items replace the oldest shortcuts when full.
+Drag names out to copy them or click a name to open it.
+The × removes the shortcut. Clipboard history opens Omarchy's existing picker.
+**Clipboard sync** controls KDE Connect for already paired devices. Install
+KDE Connect on both devices, then press Refresh and open KDE Connect to pair.
+Enable the clipboard plugin on Android. Use **Enable sync** to automatically
+share laptop copies with a paired device and **Pause** to disable that device's
+clipboard plugin in both directions. Android users can send a copy back with
+the **Send clipboard** Quick Settings tile. KDE Connect runs independently of
+Shelf and may already have sharing enabled after pairing. Enabling from Shelf
+disables sharing of entries tagged as passwords. Unmarked secrets may still
+sync. The island checks device status only while Shelf is open.
+
+For manual cross-device text, open LocalSend on the other device on the same network.
+Enter its exact device name or IP under **Nearby devices** and click **Send
+clipboard**. Accept and copy the message on the receiver. **Receive** opens
+LocalSend for incoming transfers. **Send** beside a file opens Omarchy's
+LocalSend picker. Text sending uses `localsend-cli` with stdin. LocalSend shares only when requested.
+
+The screenshot section previews the latest image in the configured screenshot
+directory, with Copy, Edit in Pinta and a confirmed move to Trash. Recording
+controls use Omarchy's recorder. Sharing detection suppresses automatic banners,
+chimes, hover previews and screenshot previews. It depends on the privacy
+service detecting the capture and cannot hide pages you open yourself.
+
+**Timer → Focus for 25 min** cycles between focus and five-minute breaks.
+Every fourth break lasts 15 minutes. Stop ends the cycle.
+
+**AI** shows up to eight recent steps per reported session. Use Timeline to
+expand them. T3 counts come from its local turn and checkpoint data. Daily
+usage adds reported input and output tokens for completed T3 turns to the
+increments in other agents' local hook counters. Costs appear only if reported.
+Hook counters reset with the runtime directory. A Claude question accepts a
+typed response or the supplied choices. T3-managed prompts stay in T3.
+
+## Media and gestures
+
+The last audible MPRIS player stays on the island while paused. A playing player
+takes precedence. Stop playback or close the player to clear it. Click the
+artwork or clock to open Media, click the bars or play icon to toggle playback,
+or middle-click the island. The meter follows the default PipeWire output,
+so other sounds on that output can also move it. It stops monitoring on pause.
+
+Swipe horizontally over the artwork to switch players or click Next player.
+Automatic selection resumes with Automatic. Drag the timeline to seek, scroll
+on artwork for volume or use Switch output to cycle audio devices. Timed
+lyrics come from MPRIS metadata, an adjacent .lrc file or a local file in
+`~/Music/Lyrics/` named `Artist - Title.lrc` or `Title.lrc`. The island
+does not send track metadata to a lyrics service.
+
+Drag down to expand, right to open History, or left to dismiss a banner.
+History holds the last 40 summaries in memory. Use **Next request** to cycle
+between waiting agents. A dismissed question returns to its own app.
+Fullscreen quiet mode suppresses banners and chimes. Open **More → Settings** to change motion, dimensions, chimes, display, tab order or activities.
+Automatic display selection follows focus. Clipboard confirmation is opt-in.
+It uses wl-paste to signal changes without reading or saving the content.
+
+Codex inside T3 emits permission hooks even during automatic review. The island
+only announces an unresolved T3 runtime request from the current run, after
+1.2 seconds. It never approves a request automatically. T3 must be running and
+its local state readable for those alerts. Terminal approvals still use hooks.
+The AI view shows tool descriptions and elapsed time, plus token counts and
+USD cost when supplied by the hook. Remote hooks need the updated helper for
+the new usage fields.
+
+## Live activity integrations
+
+By default Omarchy handles volume and brightness alerts. Disable **Avoid duplicate system alerts** to enable island indicators too. Volume uses PipeWire. Internal backlight changes use inotifywait and brightnessctl.
+Wi-Fi and VPN changes use NetworkManager. The recording clock starts when the
+privacy service detects a supported recorder. Download activity shows the combined
+size of recently written .part and .crdownload files in the XDG download directory.
+Disappearance can mean cancellation, so the banner only says the activity ended.
+
+Wrap a foreground command to announce its start and exit. The wrapper preserves
+the command's exit code and sends no command arguments to the island.
+
+```sh
+bin/island-run build client npm run build
+bin/island-run transfer photos rsync -a photos/ backup/
+```
+
+Scripts that know their percentage can report it directly. Use build, deploy,
+transfer or download with a short unique ID. Home lists running jobs. Send 100
+on completion or -1 on failure. Inactive entries expire after one hour.
+
+```sh
+omarchy-shell island progress deploy staging 35
+omarchy-shell island progress deploy staging 100
+```
+
 ## Agents
 
 **Where a click goes.** An agent inside T3 Code opens its exact thread (`t3code://threads/…`,
@@ -33,10 +144,9 @@ T3's state); in a terminal, the terminal window that runs it (tmux: your termina
 that pane); in the Antigravity IDE, its window (the one named after the project first). A session
 on your server opens its T3 thread, or the Servers page.
 
-**Servers.** This laptop is always first. Each server's actions are behind **More**: Rename (type
-the name, Enter to save), Remove (press twice; the laptop can't be removed), Reboot and Power off
-(press twice). A server needs passwordless `sudo systemctl` over key-only SSH, as the health check
-uses.
+**Servers.** Select a machine and click **Rename** to edit its display name,
+including the built-in laptop. Enter saves and Escape cancels. The name stays
+local and leaves the machine's hostname and SSH connection unchanged.
 
 **Your own events.** The calendar's **Add event** takes a title, a start time on the selected
 day, a length and an optional place. Pick **Add to**: **My events** (kept in
@@ -49,7 +159,7 @@ folder set by `assistantProject` in `neger7lost-island.json`, and that agent has
 
 **Errors and interruptions.** The island never shows "working" after a turn ended, and never
 "finished" for one that failed:
-- T3 Code: read from T3's own run record (`bin/island-t3`, read-only, every 2 s while T3 is
+- T3 Code: read from T3's own run record (`bin/island-t3`, read-only, every 2 s during work and 4.5 s while idle when T3 is
   open): running, finished, failed or interrupted, the moment it happens. T3's sleep inhibitor
   (held a minute after every run) is only a fallback when that record can't be read.
 - Esc / Ctrl+C or a denied permission (no Stop event): settled quietly by Claude's idle notice.
@@ -227,7 +337,7 @@ play/pause · scroll on the closed island: player volume · scroll over the tabs
 closes. Click a session or tile to jump to its window.
 
 ```sh
-omarchy-shell island toggle | open home|ai|media|timer|calendar|prayer|weather|servers | close | dismiss | go
+omarchy-shell island toggle | open home|ai|media|timer|calendar|prayer|weather|servers|shelf|history|settings|more | close | dismiss | go
 omarchy-shell island allow | always | deny          # answer the permission card
 omarchy-shell island pick 2                         # answer a one-question card with option 2
 omarchy-shell island timer 300 | stopwatch | stopTimer

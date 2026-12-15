@@ -15,7 +15,8 @@ Item {
 
   readonly property var vps: island.vpsService
   readonly property var servers: island.servers
-  property int selected: 0
+  property int selected: Math.max(0, servers.findIndex(function(server) { return server.host === island.selectedServer }))
+  onSelectedChanged: if (servers[selected]) island.selectedServer = servers[selected].host
   readonly property var server: servers.length ? servers[Math.min(selected, servers.length - 1)] : null
   readonly property var sample: server ? vps.samples[server.host] : null
   readonly property var hist: server ? (vps.history[server.host] || { cpu: [], mem: [], rx: [], tx: [] }) : null
@@ -23,12 +24,36 @@ Item {
   property bool addMode: false
   property string addError: ""
   property bool renaming: false
-  property bool confirmRemove: false
-  property bool menuOpen: false
-  property string pendingPower: ""   // "reboot" | "poweroff": waiting for the second press
-  readonly property bool isLaptop: !!server && server.host === "local"
+  property bool renameFailed: false
+  Process {
+    id: renameProcess
+    onExited: function(code) {
+      root.renameFailed = code !== 0
+      if (!code) { root.renaming = false; root.island.typing = false }
+    }
+  }
 
-  implicitHeight: adding ? addForm.implicitHeight : view.implicitHeight
+  property string detail: ""
+  property var processInfo: null
+  onServerChanged: {
+    detail = ""
+    if (renaming) { renaming = false; island.typing = false }
+  }
+  implicitHeight: adding ? addForm.implicitHeight : detail ? details.implicitHeight : view.implicitHeight
+  component Inspect: MouseArea {
+    required property string metric
+    anchors.fill: parent
+    cursorShape: Qt.PointingHandCursor
+    hoverEnabled: true
+    onClicked: root.detail = metric
+    Rectangle { anchors.fill: parent; radius: Style.space(10); color: "#12ffffff"; visible: parent.containsMouse }
+  }
+  ServerDetail {
+    id: details
+    width: parent.width
+    visible: !!root.detail
+    owner: root
+  }
 
   // Same lines as the alerts: warn at 85% of a threshold, trouble at it.
   function colorFor(p, key) {
@@ -185,7 +210,7 @@ Item {
         onClicked: root.submit()
       }
       Chip {
-        visible: root.servers.length > 0
+        visible: root.servers.length > 0 && !root.renaming
         glyph: "\u{F0156}"
         tint: root.island.subtle
         text: root.island.tr("vps.cancel")
@@ -198,15 +223,15 @@ Item {
 
   Column {
     id: view
-    visible: !root.adding
+    visible: !root.adding && !root.detail
     width: parent.width
     spacing: Style.space(10)
 
     // Server switcher (several servers) + add button.
-    Row {
+    Flow {
       width: parent.width
       spacing: Style.space(6)
-      visible: root.servers.length > 0
+      visible: root.servers.length > 0 && !root.renaming
       Repeater {
         model: root.servers
         Chip {
@@ -216,7 +241,7 @@ Item {
           text: modelData.name
           primary: false
           color: index === root.selected ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.06)
-          onClicked: root.selected = index
+          onClicked: { if (index === root.selected && root.sample && root.sample.ok) root.detail = "system"; else root.selected = index }
         }
       }
       Item { width: 1; height: 1 }
@@ -225,105 +250,25 @@ Item {
         tint: root.island.subtle
         onClicked: root.addMode = true
       }
-    }
-
-    // The server's actions sit behind "⋯", so nothing happens by accident.
-    // Remove and power off ask for a second press (within 4 s).
-    Timer { id: confirmTimer; interval: 4000; onTriggered: { root.confirmRemove = false; root.pendingPower = "" } }
-
-    function powerAction(action) {
-      if (pendingPower !== action) { pendingPower = action; confirmTimer.restart(); return }
-      pendingPower = ""
-      confirmTimer.stop()
-      var s = server
-      menuOpen = false
-      Quickshell.execDetached([island.pluginDir + "/bin/island-power", s.host, action, String(s.port || 22)])
-    }
-
-    function removeServer() {
-      if (!confirmRemove) { confirmRemove = true; confirmTimer.restart(); return }
-      confirmRemove = false
-      confirmTimer.stop()
-      menuOpen = false
-      Quickshell.execDetached([island.pluginDir + "/bin/island-setup", "vps-remove", server.host])
-      selected = 0
-    }
-
-    Row {
-      visible: !!root.server && !root.renaming
-      width: parent.width
-      spacing: Style.space(6)
-      Item { width: parent.width - menuChip.width - Style.space(6); height: 1 }
       Chip {
-        id: menuChip
-        glyph: "\u{F0140}"
-        tint: root.island.textColor
-        text: root.island.tr("vps.more")
-        onClicked: { root.menuOpen = !root.menuOpen; root.confirmRemove = false; root.pendingPower = "" }
-      }
-    }
-
-    // The menu: one line each, the risky ones last and in red.
-    Rectangle {
-      visible: root.menuOpen && !!root.server && !root.renaming
-      width: parent.width
-      height: visible ? menuCol.implicitHeight + Style.space(12) : 0
-      radius: Style.space(14)
-      color: Qt.rgba(1, 1, 1, 0.07)
-      border.width: 1
-      border.color: Qt.rgba(1, 1, 1, 0.08)
-      Column {
-        id: menuCol
-        x: Style.space(6); y: Style.space(6)
-        width: parent.width - Style.space(12)
-        spacing: Style.space(2)
-        Repeater {
-          model: [
-            { key: "rename", glyph: "\u{F03EB}", label: root.island.tr("vps.rename"), tint: "text", show: true },
-            { key: "remove", glyph: "\u{F0156}", label: root.confirmRemove ? root.island.tr("vps.removeConfirm").arg(root.server ? root.server.name : "") : root.island.tr("vps.remove"), tint: "bad", show: !root.isLaptop },
-            { key: "reboot", glyph: "\u{F0453}", label: root.pendingPower === "reboot" ? root.island.tr("power.confirmReboot") : root.island.tr("power.reboot"), tint: "text", show: true },
-            { key: "poweroff", glyph: "\u{F0425}", label: root.pendingPower === "poweroff" ? root.island.tr("power.confirmOff") : root.island.tr("power.off"), tint: "bad", show: true }
-          ]
-          Rectangle {
-            visible: modelData.show
-            width: menuCol.width
-            height: visible ? Style.space(36) : 0
-            radius: Style.space(10)
-            color: itemMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : "transparent"
-            PlainText {
-              x: Style.space(10)
-              anchors.verticalCenter: parent.verticalCenter
-              text: modelData.glyph
-              color: modelData.tint === "bad" ? root.island.bad : root.island.textColor
-              font.pixelSize: Style.font.subtitle
-            }
-            PlainText {
-              x: Style.space(40)
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.right: parent.right
-              anchors.rightMargin: Style.space(10)
-              text: modelData.label
-              elide: Text.ElideRight
-              color: modelData.tint === "bad" ? root.island.bad : root.island.textColor
-              font.pixelSize: Style.font.bodySmall
-              font.bold: modelData.key === "remove" || modelData.key === "poweroff" ? root.confirmRemove || root.pendingPower !== "" : false
-            }
-            MouseArea {
-              id: itemMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (modelData.key === "rename") { root.menuOpen = false; root.renaming = true; renameField.text = root.server.name; renameField.forceActiveFocus() }
-                else if (modelData.key === "remove") root.removeServer()
-                else root.powerAction(modelData.key === "reboot" ? "reboot" : "poweroff")
-              }
-            }
-          }
+        glyph: "\u{F03EB}"
+        tint: root.island.accent
+        text: root.island.tr("vps.rename")
+        onClicked: {
+          root.renameFailed = false
+          root.renaming = true
+          renameField.text = root.server.name
+          renameField.forceActiveFocus()
+          renameField.selectAll()
         }
       }
     }
 
+    PlainText {
+      visible: root.renaming && root.renameFailed
+      text: root.island.tr("vps.renameFailed")
+      color: root.island.bad
+    }
     // Rename: type the new name, Enter (or Save) to keep it.
     Row {
       visible: root.renaming
@@ -354,14 +299,15 @@ Item {
       }
       Chip {
         id: saveChip
+        enabledState: !!renameField.text.trim() && !renameProcess.running
         primary: true
         tint: root.island.accent
         text: root.island.tr("vps.save")
         onClicked: {
           var name = renameField.text.trim()
-          if (name) Quickshell.execDetached([root.island.pluginDir + "/bin/island-setup", "vps-rename", root.server.host, name])
-          root.renaming = false
-          root.island.typing = false
+          if (!name || renameProcess.running) return
+          renameProcess.command = [root.island.pluginDir + "/bin/island-setup", "vps-rename", root.server.host, name]
+          renameProcess.running = true
         }
       }
       Chip {
@@ -376,6 +322,7 @@ Item {
     Item {
       width: parent.width
       height: Style.space(40)
+      Inspect { metric: "system"; enabled: !!root.sample && root.sample.ok }
       Column {
         anchors.left: parent.left
         anchors.right: status.left
@@ -478,19 +425,13 @@ Item {
             glyph: "\u{F0450}"
             tint: root.island.textColor
             text: root.island.tr("vps.retry")
-            onClicked: root.vps.pollNow()
+            onClicked: root.vps.pollNow(root.selected)
           }
           Chip {
             glyph: "\u{F018D}"
             tint: root.island.textColor
             text: root.island.tr("vps.copyKey")
             onClicked: Quickshell.execDetached(["xdg-terminal-exec", "ssh-copy-id", "-p", String(root.server.port), "--", root.server.host])
-          }
-          Chip {
-            glyph: "\u{F0156}"
-            tint: root.island.bad
-            text: root.island.tr("vps.remove")
-            onClicked: Quickshell.execDetached([root.island.pluginDir + "/bin/island-setup", "vps-remove", root.server.host])
           }
         }
       }
@@ -509,29 +450,35 @@ Item {
           { key: "disk", label: root.island.tr("vps.disk"), v: root.sample.diskPercent,
             detail: root.sample.disk ? Model.formatKb(root.sample.disk.used) + " / " + Model.formatKb(root.sample.disk.size) : "" }
         ] : []
-        Column {
+        Item {
           width: view.width / 3
-          spacing: Style.space(4)
-          Ring {
-            anchors.horizontalCenter: parent.horizontalCenter
-            size: Style.space(66)
-            thickness: Style.space(5)
-            value: modelData.v / 100
-            color: root.colorFor(modelData.v, modelData.key)
-            label: Math.round(modelData.v) + "%"
-            labelSize: Style.font.subtitle
-          }
-          PlainText {
-            anchors.horizontalCenter: parent.horizontalCenter
-            text: modelData.label
-            font.bold: true
-            font.pixelSize: Style.font.bodySmall
-          }
-          PlainText {
-            anchors.horizontalCenter: parent.horizontalCenter
-            text: modelData.detail
-            color: root.island.subtle
-            font.pixelSize: Style.font.caption
+          height: ringColumn.implicitHeight
+          Inspect { metric: modelData.key }
+          Column {
+            id: ringColumn
+            width: parent.width
+            spacing: Style.space(4)
+            Ring {
+              anchors.horizontalCenter: parent.horizontalCenter
+              size: Style.space(66)
+              thickness: Style.space(5)
+              value: modelData.v / 100
+              color: root.colorFor(modelData.v, modelData.key)
+              label: Math.round(modelData.v) + "%"
+              labelSize: Style.font.subtitle
+            }
+            PlainText {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: modelData.label
+              font.bold: true
+              font.pixelSize: Style.font.bodySmall
+            }
+            PlainText {
+              anchors.horizontalCenter: parent.horizontalCenter
+              text: modelData.detail
+              color: root.island.subtle
+              font.pixelSize: Style.font.caption
+            }
           }
         }
       }
@@ -544,12 +491,15 @@ Item {
       spacing: Style.space(8)
       Repeater {
         model: [
-          { label: root.island.tr("vps.cpu"), values: root.hist ? root.hist.cpu : [], color: "#60a5fa" },
-          { label: root.island.tr("vps.memory"), values: root.hist ? root.hist.mem : [], color: "#c084fc" }
-        ]
+          { key: "cpu", label: root.island.tr("vps.cpu"), values: root.hist ? root.hist.cpu : [], color: "#60a5fa" },
+          { key: "memory", label: root.island.tr("vps.memory"), values: root.hist ? root.hist.mem : [], color: "#c084fc" }
+        ].concat(root.sample && root.sample.gpu >= 0 ? [
+          { key: "gpu", label: root.island.tr("vps.gpu"), values: root.hist.gpu || [], color: "#5eead4" }
+        ] : [])
         Rectangle {
-          width: (view.width - Style.space(8)) / 2
-          height: Style.space(52)
+          width: root.sample && root.sample.gpu >= 0 ? (view.width - Style.space(16)) / 3 : (view.width - Style.space(8)) / 2
+          Inspect { metric: modelData.key }
+          height: Style.space(62)
           radius: Style.space(12)
           color: Qt.rgba(1, 1, 1, 0.05)
           clip: true
@@ -570,7 +520,7 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: Style.space(10)
             y: Style.space(6)
-            text: modelData.values.length < 5 ? root.island.tr("vps.collecting") : root.island.tr("vps.lastMinute")
+            text: modelData.values.length ? Math.round(modelData.values[modelData.values.length-1]) + "%" : "…"
             color: root.island.subtle
             font.pixelSize: Style.font.caption
           }
@@ -591,25 +541,27 @@ Item {
           if (!s || !s.ok) return []
           var isl = root.island
           var out = [
-            { g: "\u{F0045}\u{F005D}", k: isl.tr("vps.network"), v: "↓ " + Model.formatRate(s.rx) + "   ↑ " + Model.formatRate(s.tx), c: isl.textColor },
-            { g: "\u{F061A}", k: isl.tr("vps.load"), v: s.load.map(function(x) { return x.toFixed(2) }).join("  "),
+            { g: "\u{F0045}\u{F005D}", key: "network", k: isl.tr("vps.network"), v: "↓ " + Model.formatRate(s.rx) + "   ↑ " + Model.formatRate(s.tx), c: isl.textColor },
+            { g: "\u{F061A}", key: "load", k: isl.tr("vps.load"), v: s.load.map(function(x) { return x.toFixed(2) }).join("  "),
               c: s.load[0] > s.cores ? isl.warn : isl.textColor },
-            { g: "\u{F04E1}", k: isl.tr("vps.swap"), v: s.swapTotal > 0 ? Model.formatKb(s.swapUsed) + " / " + Model.formatKb(s.swapTotal) : isl.tr("vps.none"),
+            { g: "\u{F04E1}", key: "swap", k: isl.tr("vps.swap"), v: s.swapTotal > 0 ? Model.formatKb(s.swapUsed) + " / " + Model.formatKb(s.swapTotal) : isl.tr("vps.none"),
               c: s.swapPercent > 50 ? isl.warn : isl.textColor }
           ]
-          if (s.containers >= 0) out.push({ g: "\u{F0868}", k: isl.tr("vps.containers"), v: String(s.containers), c: isl.textColor })
-          if (s.failedUnits >= 0) out.push({ g: "\u{F0026}", k: isl.tr("vps.failed"), v: s.failedUnits > 0 && s.failedNames ? s.failedNames : String(s.failedUnits), c: s.failedUnits > 0 ? isl.bad : isl.good })
-          if (s.rebootRequired) out.push({ g: "\u{F0709}", k: isl.tr("vps.reboot"), v: isl.tr("vps.required"), c: isl.warn })
+          if (s.containers >= 0) out.push({ g: "\u{F0868}", key: "containers", k: isl.tr("vps.containers"), v: String(s.containers), c: isl.textColor })
+          if (s.failedUnits >= 0) out.push({ g: "\u{F0026}", key: "failed", k: isl.tr("vps.failed"), v: s.failedUnits > 0 && s.failedNames ? s.failedNames : String(s.failedUnits), c: s.failedUnits > 0 ? isl.bad : isl.good })
+          if (s.rebootRequired) out.push({ g: "\u{F0709}", key: "reboot", k: isl.tr("vps.reboot"), v: isl.tr("vps.required"), c: isl.warn })
           return out
         }
         Rectangle {
           width: (view.width - Style.space(8)) / 2
-          height: Style.space(30)
+          height: Style.space(42)
+          Inspect { metric: modelData.key }
           radius: Style.space(10)
           color: Qt.rgba(1, 1, 1, 0.04)
           PlainText {
             x: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
+            id: factName
             text: modelData.k
             color: root.island.subtle
             font.pixelSize: Style.font.caption
@@ -618,6 +570,8 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(0, parent.width - factName.implicitWidth - Style.space(28))
+            horizontalAlignment: Text.AlignRight
             text: modelData.v
             color: modelData.c
             font.pixelSize: Style.font.caption
@@ -641,7 +595,11 @@ Item {
         model: root.sample && root.sample.ok ? root.sample.top.slice(0, 3) : []
         Item {
           width: view.width
-          height: Style.space(18)
+          height: Style.space(26)
+          Inspect {
+            metric: "process"
+            onPressed: root.processInfo = modelData
+          }
           Rectangle {
             anchors.left: parent.left
             anchors.bottom: parent.bottom
